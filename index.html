@@ -1258,6 +1258,11 @@ body{padding-left:0!important}
     <div class="dashboard-chip">ABG · Gestión local</div>
   </section>
 
+  <section class="panel" aria-label="Faltantes prioritarios" style="border:2px solid #fecaca;background:linear-gradient(120deg,#fff1f2,#fff);border-radius:20px">
+    <h2 style="color:#991b1b;margin:0 0 12px">Faltantes prioritarios</h2>
+    <button class="secondary" data-kpi="shortage" style="display:block;text-align:left;width:100%;padding:16px;border-color:#fecaca"><strong id="shortageTotal" style="font-size:40px;color:#b42318">0</strong> productos <div id="shortageBreakdown"></div></button>
+    <div style="display:flex;gap:10px;margin-top:12px;flex-wrap:wrap"><button class="secondary" data-kpi="shortageFofar">FOFAR · <strong id="shortageFofar">0</strong></button><button class="secondary" data-kpi="shortageIaaps">IAAPS · <strong id="shortageIaaps">0</strong></button></div>
+  </section>
   <section class="kpi-grid" aria-label="Indicadores de stock">
     <button class="kpi critical" data-kpi="zero"><strong id="kpiZero">0</strong><span>Stock cero / Quiebre</span></button>
     <button class="kpi warning" data-kpi="critical"><strong id="kpiCritical">0</strong><span>Crítico · Bajo 20%</span></button>
@@ -1886,8 +1891,14 @@ function renderAlerts(){
   const lastStock=localStorage.getItem(STORAGE.lastStock);if(lastStock&&!sameDay(lastStock))a.push(`<div class="alert warning">Último stock Rayen: ${new Date(lastStock).toLocaleString("es-CL")}. Para pedidos y reporte de trazadores debes actualizar stock el mismo día.</div>`);
   $("alertsArea").innerHTML=a.join("")
 }
+function isPriorityShortage(m){const s=stockFor(m);return s===0||(s>0&&state(m)==="CRÍTICO")}
 function renderKPIs(){
   const xs=master.map(m=>({m,st:state(m)}));
+  const missing=master.filter(isPriorityShortage),zero=missing.filter(m=>stockFor(m)===0).length;
+  $("shortageTotal").textContent=missing.length;
+  $("shortageBreakdown").textContent=zero+" en quiebre · "+(missing.length-zero)+" bajo el 20%";
+  $("shortageFofar").textContent=missing.filter(m=>classificationFor(m).fofar).length;
+  $("shortageIaaps").textContent=missing.filter(m=>classificationFor(m).iaaps).length;
   $("kpiZero").textContent=xs.filter(x=>stockFor(x.m)===0).length;
   $("kpiCritical").textContent=xs.filter(x=>x.st==="CRÍTICO"&&stockFor(x.m)>0).length;
   $("kpiReview").textContent=xs.filter(x=>x.st==="REVISAR").length;
@@ -1914,7 +1925,7 @@ function weeksSinceWeeklyCount(m){const d=lastWeeklyCountDate(m);if(!d)return 99
 
 function filteredMaster(){
   const q=norm($("searchInput").value),p=$("programFilter").value,s=$("stateFilter").value,type=$("productTypeFilter")?.value||"",admin=$("adminCategoryFilter")?.value||"",detail=norm($("adminDetailFilter")?.value||"");
-  return master.filter(m=>{if(q&&!norm(m.glosaABG+" "+(m.glosaBodega||"")).includes(q))return false;if(p&&program(m)!==p)return false;if(s&&state(m)!==s)return false;if(type&&classificationFor(m).productType!==type)return false;if(admin&&!hasAdminCategory(m,admin))return false;if(detail&&!classificationDetail(m).includes(detail))return false;if(activeQuick==="zero"&&stockFor(m)!==0)return false;if(activeQuick==="critical"&&(state(m)!=="CRÍTICO"||stockFor(m)===0))return false;if(activeQuick==="review"&&state(m)!=="REVISAR")return false;if(activeQuick==="warehouse"&&action(m)!=="REVISAR BODEGA")return false;if(activeQuick==="notify"&&action(m)!=="INFORMAR")return false;if(activeQuick==="risk"&&risk(m)!=="ALTO")return false;if(activeQuick==="overstock"&&!isOverstock(m))return false;if(activeQuick==="expiry"&&!expiryFor(m))return false;if(activeQuick==="exception"&&!exceptionsFor(m).length)return false;return true})
+  return master.filter(m=>{if(["shortage","shortageFofar","shortageIaaps"].includes(activeQuick)){if(!isPriorityShortage(m))return false;if(activeQuick==="shortageFofar"&&!classificationFor(m).fofar)return false;if(activeQuick==="shortageIaaps"&&!classificationFor(m).iaaps)return false;}if(q&&!norm(m.glosaABG+" "+(m.glosaBodega||"")).includes(q))return false;if(p&&program(m)!==p)return false;if(s&&state(m)!==s)return false;if(type&&classificationFor(m).productType!==type)return false;if(admin&&!hasAdminCategory(m,admin))return false;if(detail&&!classificationDetail(m).includes(detail))return false;if(activeQuick==="zero"&&stockFor(m)!==0)return false;if(activeQuick==="critical"&&(state(m)!=="CRÍTICO"||stockFor(m)===0))return false;if(activeQuick==="review"&&state(m)!=="REVISAR")return false;if(activeQuick==="warehouse"&&action(m)!=="REVISAR BODEGA")return false;if(activeQuick==="notify"&&action(m)!=="INFORMAR")return false;if(activeQuick==="risk"&&risk(m)!=="ALTO")return false;if(activeQuick==="overstock"&&!isOverstock(m))return false;if(activeQuick==="expiry"&&!expiryFor(m))return false;if(activeQuick==="exception"&&!exceptionsFor(m).length)return false;return true})
 }
 
 function medicineMetaFor(m){return medicineMeta[norm(m.glosaABG)]||{}}
@@ -2594,6 +2605,9 @@ async function importBackup(file){const x=JSON.parse(await file.text());if(!conf
 
 
 const KPI_TITLES={
+  shortage:["Faltantes prioritarios","Stock cero o cobertura inferior al 20%."],
+  shortageFofar:["Faltantes FOFAR","Productos prioritarios clasificados FOFAR."],
+  shortageIaaps:["Faltantes IAAPS","Productos prioritarios clasificados IAAPS."],
   zero:["Stock cero / Quiebre","Productos con stock registrado igual a cero."],
   critical:["Crítico · Bajo 20%","Productos con stock positivo y cobertura inferior al 20% del consumo mensual."],
   review:["Mínimo · Bajo 40%","Productos con cobertura entre 20% y menos de 40% del consumo mensual."],
@@ -2607,7 +2621,7 @@ const KPI_TITLES={
 
 function renderKpiQuick(key){
   activeQuick=key;
-  const rows=filteredMaster();
+  const rows=filteredMaster();if(["shortage","shortageFofar","shortageIaaps"].includes(key))rows.sort((a,b)=>(stockFor(a)===0?0:1)-(stockFor(b)===0?0:1)||a.glosaABG.localeCompare(b.glosaABG));
   const meta=KPI_TITLES[key]||["Productos","Vista filtrada"];
   $("kpiQuickTitle").textContent=meta[0];
   $("kpiQuickSubtitle").textContent=`${rows.length} producto(s) · ${meta[1]}`;
