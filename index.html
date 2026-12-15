@@ -1207,6 +1207,28 @@ body{padding-left:0!important}
     <span id="stockBadge">Sin stock cargado</span>
   </div>
 </header>
+<section class="panel" style="margin:12px 0;padding:14px" aria-label="Sincronización privada ABG">
+  <div class="button-row wrap"><strong>Sincronización ABG</strong><span id="abgSyncStatus" role="status" aria-live="polite">Modo local · sin conexión a la nube</span><button type="button" id="abgSyncOpen" class="secondary">Conectar / sincronizar</button></div>
+</section>
+<dialog id="abgSyncDialog" class="large-dialog">
+  <form method="dialog">
+    <div class="dialog-head"><div><h3>Datos ABG en la nube</h3><p>Acceso privado mediante correo verificado. No afecta MH ni el portal conjunto.</p></div><button value="close" class="secondary">Cerrar</button></div>
+    <div id="abgSyncMessage" class="info-strip" role="status" aria-live="polite"></div>
+    <div id="abgSyncLogin">
+      <label>Correo autorizado<input type="email" id="abgSyncEmail" autocomplete="email" placeholder="Correo autorizado"></label>
+      <div class="button-row wrap"><button type="button" id="abgSyncSend" class="good-btn">Enviar enlace de acceso</button></div>
+      <label>Código (si el correo contiene uno)<input id="abgSyncOtp" autocomplete="one-time-code" inputmode="numeric"></label>
+      <button type="button" id="abgSyncVerify" class="secondary">Verificar código</button>
+    </div>
+    <div id="abgSyncActions" hidden>
+      <p id="abgSyncAccount"></p>
+      <p>Primera vez: conecta desde el computador que contiene tus datos actualizados. Si ya existe una copia de nube, no se permite sobrescribirla con una copia local sin vincular.</p>
+      <div class="button-row wrap"><button type="button" id="abgSyncRead" class="good-btn">Cargar datos de nube</button><button type="button" id="abgSyncWrite" class="secondary">Guardar datos de este equipo</button><button type="button" id="abgSyncCheck" class="secondary">Comprobar conexión</button><button type="button" id="abgSyncLogout" class="secondary">Cerrar sesión</button></div>
+    </div>
+    <p>En un computador compartido, usa una ventana privada y cierra la sesión. La aplicación conserva su copia local, incluso cuando no hay conexión.</p>
+    <button type="button" id="abgSyncBackup" class="secondary">Descargar respaldo local completo</button>
+  </form>
+</dialog>
 <nav id="moduleTopbar" class="module-topbar" aria-label="Módulos principales">
   <div class="module-topbar-inner">
     <button type="button" class="module-menu-btn active" data-top-menu="home"><span>⌂</span><strong>Resumen</strong></button>
@@ -1729,7 +1751,7 @@ async function getMHSupabase(){
 }
 
 function load(k,f){try{return JSON.parse(localStorage.getItem(k))??f}catch{return f}}
-function save(k,v){localStorage.setItem(k,JSON.stringify(v))}
+function save(k,v){localStorage.setItem(k,JSON.stringify(v));if(k!==STORAGE.mhRedistributionCache&&window.abgSyncChanged)window.abgSyncChanged()}
 function norm(v){return String(v??"").normalize("NFD").replace(/[\u0300-\u036f]/g,"").toUpperCase().replace(/,/g,".").replace(/[^\w.%/+\- ]/g," ").replace(/\s+/g," ").trim()}
 function num(v){if(v===null||v===undefined||v==="")return null;if(typeof v==="number")return Number.isFinite(v)?v:null;let s=String(v).trim().replace(/\s/g,"");if(s.includes(",")&&!s.includes("."))s=s.replace(",",".");else if(s.includes(",")&&s.includes(".")){if(s.lastIndexOf(",")>s.lastIndexOf("."))s=s.replace(/\./g,"").replace(",",".");else s=s.replace(/,/g,"")}const x=Number(s);return Number.isFinite(x)?x:null}
 function esc(v){return String(v??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#039;"}[c]))}
@@ -1801,7 +1823,7 @@ async function loadStock(file){
   if(!art||!stk)throw Error("No encontré las columnas de producto y stock.");
   prevStockMap={...stockMap};save(STORAGE.prevStock,prevStockMap);stockMap={};
   rows.forEach(r=>{if(r[art]){const v=num(r[stk]);if(v!==null)stockMap[norm(r[art])]=v}});
-  save(STORAGE.stock,stockMap);localStorage.setItem(STORAGE.lastStock,new Date().toISOString());updateStockouts();renderAll()
+  save(STORAGE.stock,stockMap);localStorage.setItem(STORAGE.lastStock,new Date().toISOString());if(window.abgSyncChanged)window.abgSyncChanged();updateStockouts();renderAll()
 }
 function updateStockouts(){
   const now=new Date().toISOString();
@@ -2079,7 +2101,7 @@ function newWeeklyInventory(){
   currentWeekly=[];
   $("weeklyDate").value=todayISO();
   $("weeklyResponsible").value="";
-  try{localStorage.removeItem(STORAGE.weeklyDraft)}catch(e){}
+  try{localStorage.removeItem(STORAGE.weeklyDraft);if(window.abgSyncChanged)window.abgSyncChanged()}catch(e){}
   renderWeekly();
 }
 
@@ -3024,7 +3046,168 @@ $("closeConsumptionTrend").onclick=()=>$("consumptionTrendDialog").close();
 ["consumptionTrendProgram","consumptionTrendSearch","consumptionTrendSort"].forEach(id=>$(id).addEventListener(id==="consumptionTrendSearch"?"input":"change",renderConsumptionTrend));
 $("exportManagementTop").onclick=()=>{$("exportManagementBtn").click();closeTopMenus()};
 $("exportKpiQuick").onclick=exportKpiQuickView;
-init().catch(e=>{$("masterBadge").textContent="Error al cargar maestro";$("summaryText").textContent=e.message;console.error(e)});
+
+/* Sincronización exclusiva ABG. El SDK nunca recibe una clave privilegiada.
+   No cambiar las claves de almacenamiento ni el cliente MH. */
+const ABG_SYNC_TABLE="abg_operational_state",ABG_SYNC_META="abg_sync_meta_v1";
+const ABG_SYNC_KEYS=Object.values(STORAGE).filter(k=>k!==STORAGE.mhRedistributionCache).sort();
+let abgCloud=null,abgUser=null,abgRemote=null,abgBusy=false,abgSyncTimer=null,abgSyncBlocked=false,abgQueued=false,abgReloading=false;
+const own=(obj,key)=>Object.prototype.hasOwnProperty.call(obj,key);
+function abgSnapshot(){
+  return {format:1,values:Object.fromEntries(ABG_SYNC_KEYS.map(k=>[k,localStorage.getItem(k)]))};
+}
+function abgValidatePayload(p){
+  if(!p||p.format!==1||!p.values||Object.keys(p.values).length!==ABG_SYNC_KEYS.length)throw Error("Formato de copia incompatible. No se modificaron los datos locales.");
+  for(const k of ABG_SYNC_KEYS){
+    if(!own(p.values,k)||p.values[k]!==null&&typeof p.values[k]!=="string")throw Error("Copia incompleta o incompatible.");
+    if(p.values[k]!==null){
+      if(k===STORAGE.lastStock){if(!Number.isFinite(Date.parse(p.values[k])))throw Error("Fecha de stock inválida.")}
+      else JSON.parse(p.values[k]);
+    }
+  }
+  return p;
+}
+function abgCanonical(p){return JSON.stringify(ABG_SYNC_KEYS.map(k=>p.values[k]))}
+async function abgHash(p){
+  const bytes=new TextEncoder().encode(abgCanonical(p));
+  return [...new Uint8Array(await crypto.subtle.digest("SHA-256",bytes))].map(x=>x.toString(16).padStart(2,"0")).join("");
+}
+function abgMeta(){return load(ABG_SYNC_META,null)}
+function abgSetMeta(revision,hash){localStorage.setItem(ABG_SYNC_META,JSON.stringify({user:abgUser.id,revision,hash}))}
+function abgMessage(msg){
+  $("abgSyncStatus").textContent=msg;$("abgSyncMessage").textContent=msg;
+}
+function abgShowAccount(){
+  $("abgSyncLogin").hidden=!!abgUser;$("abgSyncActions").hidden=!abgUser;
+  $("abgSyncAccount").textContent=abgUser?"Sesión: "+(abgUser.email||"Cuenta verificada"):"";
+}
+function abgBackup(){downloadJSON({type:"abg-sync-local-backup",createdAt:new Date().toISOString(),payload:abgSnapshot()},`Respaldo_completo_ABG_${todayISO()}.json`)}
+async function abgClient(){
+  if(abgCloud)return abgCloud;
+  await ensureSupabaseJS();
+  abgCloud=window.supabase.createClient(MH_SUPABASE_URL,MH_SUPABASE_KEY,{auth:{storageKey:"abg-private-auth-v1",persistSession:true,autoRefreshToken:true,detectSessionInUrl:true}});
+  return abgCloud;
+}
+async function abgFetch(){
+  const {data,error}=await abgCloud.from(ABG_SYNC_TABLE).select("revision,payload,updated_at").eq("workspace","ABG").maybeSingle();
+  if(error)throw error;
+  if(!data)throw Error("La cuenta no tiene acceso autorizado a ABG. No se enviaron datos.");
+  if(data.payload!==null)abgValidatePayload(data.payload);
+  abgRemote=data;return data;
+}
+async function abgCheck(){
+  const client=await abgClient();
+  const session=await client.auth.getSession();if(session.error)throw session.error;
+  if(!session.data.session){abgUser=null;abgRemote=null;abgShowAccount();abgMessage("Modo local · inicia sesión para sincronizar.");return}
+  const user=await client.auth.getUser();if(user.error)throw user.error;
+  abgUser=user.data.user;abgShowAccount();
+  const remote=await abgFetch(),metadata=abgMeta();
+  if(abgSyncBlocked){abgMessage("Otra pestaña modificó datos locales. Recarga antes de sincronizar.");return}
+  if(remote.payload===null){abgMessage("Nube vacía · inicia la copia desde el equipo con tus registros completos.");return}
+  if(!metadata||metadata.user!==abgUser.id){abgMessage("Hay datos en la nube · pulsa Cargar datos de nube para vincular este equipo.");return}
+  const hash=await abgHash(abgSnapshot());
+  if(metadata.revision!==remote.revision){abgMessage(hash===metadata.hash?"Hay una versión más reciente en nube · pulsa Cargar datos de nube.":"Conflicto: hay cambios locales y una versión nueva en nube. Respalda antes de cargar.");return}
+  if(hash!==metadata.hash){await abgWrite(false,true);return}
+  abgMessage("Sincronizado · "+new Date(remote.updated_at).toLocaleString("es-CL"));
+}
+async function abgRun(fn){
+  if(abgBusy)return;
+  abgBusy=true;
+  try{await fn()}catch(err){console.error("ABG sync:",err?.message||err);abgMessage("Sin sincronizar · "+(err?.message||"Error de conexión")+". Tus datos siguen en este navegador.")}finally{abgBusy=false;if(abgQueued&&abgUser&&!abgSyncBlocked)abgSchedule()}
+}
+async function abgWrite(explicit,inside=false){
+  if(!inside)return abgRun(()=>abgWrite(explicit,true));
+  if(!abgUser||!abgCloud)throw Error("Primero inicia sesión.");
+  if(abgSyncBlocked)throw Error("Otra pestaña modificó datos; recarga antes de guardar.");
+  const remote=await abgFetch(),meta=abgMeta();
+  if(remote.payload===null){
+    if(!explicit){abgMessage("Nube vacía · debes iniciar la primera copia manualmente.");return}
+    if(!confirm("¿Crear la primera copia privada ABG con TODOS los datos guardados en este equipo? Usa el equipo con los datos más recientes."))return;
+  }else if(!meta||meta.user!==abgUser.id||meta.revision!==remote.revision){
+    abgMessage("Guardado bloqueado: la nube ya tiene otra versión. Respalda tu copia local y carga la versión de nube antes de editar.");return;
+  }
+  const payload=abgValidatePayload(abgSnapshot()),hash=await abgHash(payload);
+  if(remote.payload!==null&&meta.hash===hash){abgMessage("Sincronizado · "+new Date(remote.updated_at).toLocaleString("es-CL"));return}
+  abgMessage("Guardando en nube…");
+  const revision=crypto.randomUUID();
+  const {data,error}=await abgCloud.from(ABG_SYNC_TABLE).update({payload,revision}).eq("workspace","ABG").eq("revision",remote.revision).select("revision,updated_at").maybeSingle();
+  if(error)throw error;
+  if(!data||data.revision!==revision)throw Error("No se confirmó el guardado: versión modificada o permisos insuficientes.");
+  abgSetMeta(data.revision,hash);abgRemote={...data,payload};
+  abgMessage("Sincronizado · "+new Date(data.updated_at).toLocaleString("es-CL"));
+  if(await abgHash(abgSnapshot())!==hash)window.abgSyncChanged();
+}
+async function abgRead(){
+  if(!abgUser)throw Error("Primero inicia sesión.");
+  if(abgSyncBlocked)throw Error("Otra pestaña modificó datos; recarga antes de cargar.");
+  const remote=await abgFetch();
+  if(remote.payload===null)throw Error("Todavía no hay una copia en la nube.");
+  const incoming=abgValidatePayload(remote.payload),hash=await abgHash(incoming);
+  if(!confirm("Cargar los datos ABG de la nube reemplazará la copia local de este navegador. Se descargará un respaldo completo de esta copia antes. ¿Continuar?"))return;
+  // La copia previa se exporta antes de escribir. Si falla alguna escritura, se revierte.
+  const before=abgSnapshot();abgBackup();
+  const oldMeta=localStorage.getItem(ABG_SYNC_META);
+  try{
+    for(const k of ABG_SYNC_KEYS)localStorage.removeItem(k);
+    for(const k of ABG_SYNC_KEYS)if(incoming.values[k]!==null)localStorage.setItem(k,incoming.values[k]);
+    abgSetMeta(remote.revision,hash);
+  }catch(err){
+    for(const k of ABG_SYNC_KEYS)localStorage.removeItem(k);
+    for(const k of ABG_SYNC_KEYS)if(before.values[k]!==null)localStorage.setItem(k,before.values[k]);
+    if(oldMeta===null)localStorage.removeItem(ABG_SYNC_META);else localStorage.setItem(ABG_SYNC_META,oldMeta);
+    throw Error("No se pudo aplicar la copia. Se intentó restaurar los registros previos; conserva el respaldo descargado.");
+  }
+  abgReloading=true;location.reload();
+}
+function abgSchedule(){
+  if(!abgUser||abgSyncBlocked)return;
+  clearTimeout(abgSyncTimer);
+  abgSyncTimer=setTimeout(()=>{abgSyncTimer=null;if(abgBusy)return;abgQueued=false;abgWrite(false)},1500);
+}
+function abgSetupSync(){
+  window.abgSyncChanged=()=>{
+    if(!abgUser||abgSyncBlocked)return;
+    abgQueued=true;abgMessage("Cambios locales · guardado en nube pendiente");abgSchedule();
+  };
+  $("abgSyncOpen").onclick=()=>{$("abgSyncDialog").showModal();abgRun(abgCheck)};
+  $("abgSyncSend").onclick=()=>abgRun(async()=>{
+    const email=$("abgSyncEmail").value.trim();
+    if(!email||!$("abgSyncEmail").checkValidity())throw Error("Ingresa un correo válido.");
+    const client=await abgClient();
+    const {error}=await client.auth.signInWithOtp({email,options:{emailRedirectTo:location.origin+location.pathname}});
+    if(error)throw error;abgMessage("Revisa el correo. Abre el enlace o ingresa el código recibido.");
+  });
+  $("abgSyncVerify").onclick=()=>abgRun(async()=>{
+    const client=await abgClient(),email=$("abgSyncEmail").value.trim(),token=$("abgSyncOtp").value.trim();
+    if(!email||!token)throw Error("Completa el correo y código.");
+    const {error}=await client.auth.verifyOtp({email,token,type:"email"});if(error)throw error;
+    $("abgSyncOtp").value="";await abgCheck();
+  });
+  $("abgSyncRead").onclick=()=>abgRun(abgRead);
+  $("abgSyncWrite").onclick=()=>abgWrite(true);
+  $("abgSyncCheck").onclick=()=>abgRun(abgCheck);
+  $("abgSyncBackup").onclick=abgBackup;
+  $("abgSyncLogout").onclick=()=>abgRun(async()=>{
+    if(!confirm("Cerrar sesión de nube. Los registros locales permanecerán en este navegador. ¿Continuar?"))return;
+    clearTimeout(abgSyncTimer);abgSyncTimer=null;abgQueued=false;
+    const {error}=await abgCloud.auth.signOut({scope:"local"});if(error)throw error;
+    abgUser=null;abgRemote=null;abgShowAccount();abgMessage("Sesión cerrada · datos locales conservados.");
+  });
+  window.addEventListener("storage",e=>{
+    if(ABG_SYNC_KEYS.includes(e.key)&&e.oldValue!==e.newValue){
+      abgSyncBlocked=true;clearTimeout(abgSyncTimer);
+      abgMessage("Cambios en otra pestaña · recarga antes de sincronizar.");
+    }
+  });
+  window.addEventListener("online",()=>{if(abgUser)abgRun(abgCheck)});
+  window.addEventListener("beforeunload",e=>{
+    if(!abgReloading&&abgUser&&(abgBusy||abgQueued||abgSyncTimer!==null&&$("abgSyncStatus").textContent.includes("pendiente"))){e.preventDefault();e.returnValue=""}
+  });
+  // Revisar una sesión existente o el enlace de autenticación; no crea copia de nube sin confirmación.
+  if(localStorage.getItem("abg-private-auth-v1")||location.hash.includes("access_token")||location.search.includes("code="))abgRun(abgCheck);
+}
+
+init().then(abgSetupSync).catch(e=>{$("masterBadge").textContent="Error al cargar maestro";$("summaryText").textContent=e.message;console.error(e)});
 
 </script>
 </body>
