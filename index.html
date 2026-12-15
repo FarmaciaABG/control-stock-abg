@@ -1460,6 +1460,8 @@ body{padding-left:0!important}
     <div id="orderStatus" class="info-strip"></div>
     <div class="button-row wrap"><button type="button" id="prepareOrder" class="good-btn">Preparar pedido</button><button type="button" id="exportOrder" class="secondary">Descargar pedido</button></div>
     <div id="orderAudit" class="info-strip" role="status"></div>
+    <div id="orderDraftStatus" class="muted" role="status"></div><div id="orderValidation" class="info-strip result-diff" role="alert" hidden></div>
+    <div class="button-row wrap"><button type="button" id="orderDraftDownload" class="secondary">Respaldar borrador</button><label>Recuperar borrador<input id="orderDraftImport" type="file" accept=".json,application/json"></label></div>
     <p class="muted">Puedes ajustar el stock de todos los productos para este pedido; no se modifica el stock Rayen guardado. Completa también los campos vacíos si falta información. La solicitud teórica se recalcula automáticamente.</p>
     <div class="button-row wrap"><label>Buscar producto<input id="orderSearch" type="search" placeholder="Nombre o glosa"></label><label>Mostrar<select id="orderFilter"><option value="all">Todas las líneas</option><option value="pending">Pendientes de revisión</option><option value="linked">Vinculadas al maestro</option></select></label></div>
     <div class="table-wrap"><table><thead><tr><th>Hoja</th><th>Producto oficial / ABG</th><th>Estado del cruce / datos</th><th>CPM 3M</th><th>Stock</th><th>Solicitud teórica</th><th>Solicitud real</th></tr></thead><tbody id="orderTable"></tbody></table></div>
@@ -1664,7 +1666,7 @@ const STORAGE={
   timeline:"abg_v3_consumption_timeline",stock:"abg_v3_stock",prevStock:"abg_v3_prev_stock",lastStock:"abg_v3_last_stock",
   warehouse:"abg_v3_warehouse",arsenalAdd:"abg_v3_arsenal_add",arsenalOverride:"abg_v3_arsenal_override",arsenalRemoved:"abg_v3_arsenal_removed",
   weekly:"abg_v3_weekly_inventory",weeklyDraft:"abg_v3_weekly_draft",generalDates:"abg_v3_general_dates",generalHistory:"abg_v3_general_history",
-  participants:"abg_v3_participants",orders:"abg_v3_orders",expiries:"abg_v3_expiries",stockouts:"abg_v3_stockouts",
+  participants:"abg_v3_participants",orders:"abg_v3_orders",orderDraft:"abg_v3_order_draft",expiries:"abg_v3_expiries",stockouts:"abg_v3_stockouts",
   orderDates:"abg_v3_order_dates",medicineMeta:"abg_v3_medicine_meta",controlledReconciliation:"abg_v36_controlled_reconciliation",
   mhRedistributionCache:"abg_v310_mh_redistribution_cache"};
 const DEFAULT_ORDER_DATES=["2026-09-17","2026-10-16","2026-11-13","2026-12-18"];
@@ -2218,6 +2220,36 @@ function orderTemplateRows(){
   }));
 }
 let orderUnlinkedMaster=[],orderPreparedDate=null;
+const ORDER_VALUE_FIELDS=["cpm","stock","theoretical","real"],ORDER_FIELD_LABELS={cpm:"CPM 3M",stock:"Stock",theoretical:"Solicitud teórica",real:"Solicitud real"};
+function orderDraftSnapshot(){return {version:1,date:orderPreparedDate,items:currentOrder,unlinked:orderUnlinkedMaster,savedAt:new Date().toISOString()}}
+function saveOrderDraft(){
+  if(!currentOrder.length)return;
+  try{const draft=orderDraftSnapshot();save(STORAGE.orderDraft,draft);$("orderDraftStatus").textContent="Borrador guardado en este navegador · "+new Date(draft.savedAt).toLocaleString("es-CL");}
+  catch(err){$("orderDraftStatus").textContent="No se pudo guardar el borrador local. Descarga un respaldo antes de cerrar o actualizar."}
+}
+function downloadOrderDraft(){if(!currentOrder.length)return alert("No hay un pedido preparado.");downloadJSON(orderDraftSnapshot(),`Respaldo_pedido_ABG_${orderPreparedDate||todayISO()}.json`)}
+function validOrderValue(v,field){return v===null||typeof v==="number"&&Number.isFinite(v)&&v>=0&&(!["theoretical","real"].includes(field)||Number.isInteger(v))}
+function validateOrderDraft(d){
+  if(!d||typeof d.date!=="string"||!/^\d{4}-\d{2}-\d{2}$/.test(d.date)||!Array.isArray(d.items))throw Error("El archivo no corresponde a un borrador de pedido ABG.");
+  const template=orderTemplateRows();if(d.items.length!==template.length)throw Error("El borrador no coincide con el número de líneas de la plantilla.");
+  template.forEach((r,i)=>{const a=d.items[i];if(!a||r.sheet!==a.sheet||r.product!==a.product||String(r.type??"")!==String(a.type??""))throw Error("El borrador no coincide con la plantilla en la línea "+(i+1)+". No se modificó el pedido.");for(const f of ORDER_VALUE_FIELDS)if(!validOrderValue(a[f],f))throw Error("Cantidad no válida en "+r.product+" ("+ORDER_FIELD_LABELS[f]+"). No se modificó el pedido.");});return template;
+}
+function restoreOrderDraft(d){
+  const template=validateOrderDraft(d),built=buildOrderRows(master,template);
+  built.items.forEach((r,i)=>{
+    const a=d.items[i],original={cpm:r.cpm,stock:r.stock,theoretical:a.cpm===null||a.stock===null?null:Math.max(0,Math.round(a.cpm*1.15-a.stock)),real:a.theoretical};
+    for(const f of ORDER_VALUE_FIELDS){r[f]=a[f];if(Object.prototype.hasOwnProperty.call(a.manual||{},f)||a[f]!==original[f]){r.manual[f]=a[f];r.editable[f]=true;}if(a.invalid?.[f]){r.invalid[f]=true;r.editable[f]=true;r.invalidRaw??={};r.invalidRaw[f]=typeof a.invalidRaw?.[f]==="string"?a.invalidRaw[f]:String(a[f]??"");}}
+  });
+  currentOrder=built.items;orderUnlinkedMaster=built.outside;orderPreparedDate=d.date;
+  $("orderSearch").value="";$("orderFilter").value="all";renderOrderTable();saveOrderDraft();
+}
+async function importOrderDraft(file){try{const d=JSON.parse(await file.text());validateOrderDraft(d);if(currentOrder.length){if(!confirm("Recuperar el borrador reemplazará el pedido abierto. Se descargará primero un respaldo del pedido actual. ¿Continuar?"))return;downloadOrderDraft()}restoreOrderDraft(d);alert("Borrador recuperado. Revisa las líneas pendientes antes de descargar el Excel.");}catch(err){alert(err.message)}}
+function orderInvalidEntries(){
+  const errors=[];currentOrder.forEach((r,i)=>ORDER_VALUE_FIELDS.forEach(field=>{if(r.invalid?.[field])errors.push({i,field,product:r.product})}));
+  document.querySelectorAll(".order-input").forEach(x=>{if(!x.checkValidity()&&!errors.some(e=>e.i===Number(x.dataset.i)&&e.field===x.dataset.field))errors.push({i:Number(x.dataset.i),field:x.dataset.field,product:currentOrder[Number(x.dataset.i)]?.product||"Producto"});});return errors;
+}
+function renderOrderValidation(){const errors=orderInvalidEntries(),box=$("orderValidation");box.hidden=!errors.length;box.textContent=errors.length?`Revisa ${errors.length} casilla(s): `+errors.slice(0,8).map(e=>e.product+" · "+ORDER_FIELD_LABELS[e.field]).join("; ")+(errors.length>8?"…":""):"";return errors;}
+function focusOrderError(errors){const first=errors[0];$("orderSearch").value="";$("orderFilter").value="all";renderOrderTable();const input=document.querySelector(`.order-input[data-i="${first.i}"][data-field="${first.field}"]`);if(input){input.scrollIntoView({block:"center"});input.focus();input.reportValidity();}}
 function buildOrderRows(catalog,templateRows){
   const rows=templateRows.map(r=>{
     const match=resolveOrderProduct(r.product,catalog);
@@ -2249,12 +2281,14 @@ function buildOrderRows(catalog,templateRows){
 function prepareOrder(){
   const e=orderEligibility();$("orderStatus").textContent=e.msg;if(!e.ok)return alert(e.msg);
   try{
+    if(currentOrder.length&&orderPreparedDate!==e.date){if(!confirm("Hay un pedido de otro período abierto. Se descargará su respaldo antes de preparar el nuevo. ¿Continuar?"))return;downloadOrderDraft();}
+    if(!currentOrder.length){const previous=load(STORAGE.orderDraft,null);if(previous?.date===e.date){restoreOrderDraft(previous);return;}if(previous?.items?.length&&previous.date!==e.date&&!confirm("Existe un borrador de otro período. Abre y respalda ese pedido si lo necesitas. ¿Preparar un pedido nuevo?"))return;}
     const result=buildOrderRows(master,orderTemplateRows());
     // Mantener edición manual en memoria al volver a preparar el mismo pedido.
-    const edits=new Map(currentOrder.filter(r=>orderPreparedDate===e.date).map(r=>[JSON.stringify([r.sheet,r.product]),r.manual||{}]));
+    const edits=new Map(currentOrder.filter(r=>orderPreparedDate===e.date).map(r=>[JSON.stringify([r.sheet,r.product]),r]));
     currentOrder=result.items;orderUnlinkedMaster=result.outside;orderPreparedDate=e.date;
-    currentOrder.forEach(r=>{const saved=edits.get(JSON.stringify([r.sheet,r.product]))||{};for(const field of ["cpm","stock","theoretical","real"])if(r.editable[field]&&Object.prototype.hasOwnProperty.call(saved,field))setOrderManual(r,field,saved[field])});
-    $("orderSearch").value="";$("orderFilter").value="all";renderOrderTable();
+    currentOrder.forEach(r=>{const previous=edits.get(JSON.stringify([r.sheet,r.product]))||{},saved=previous.manual||{};for(const field of ORDER_VALUE_FIELDS){if(r.editable[field]&&Object.prototype.hasOwnProperty.call(saved,field))setOrderManual(r,field,saved[field]);if(previous.invalid?.[field]){r.editable[field]=true;r.invalid[field]=true;r.invalidRaw??={};r.invalidRaw[field]=previous.invalidRaw?.[field]??String(previous[field]??"");}}});
+    $("orderSearch").value="";$("orderFilter").value="all";renderOrderTable();saveOrderDraft();
   }catch(err){alert(err.message)}
 }
 function orderNeedsReview(r){return r.status!=="Vinculado"||r.cpm===null||r.stock===null||r.real===null}
@@ -2276,7 +2310,7 @@ function setOrderManual(r,field,value){
 function orderFieldCell(r,i,field,label){
   if(!r.editable[field])return `<span data-order-display="${field}">${r[field]===null?"":fmt(r[field],field==="theoretical"?0:1)}</span>`;
   const step=field==="cpm"||field==="stock"?"any":"1";
-  return `<input class="order-input" aria-label="${label} de ${esc(r.product)}" data-i="${i}" data-field="${field}" type="number" min="0" step="${step}" value="${r[field]??""}"${r.invalid[field]?' aria-invalid="true"':""}>`;
+  return `<input class="order-input" aria-label="${label} de ${esc(r.product)}" data-i="${i}" data-field="${field}" type="number" min="0" step="${step}" value="${esc(r.invalid[field]?(r.invalidRaw?.[field]??r[field]??""):(r[field]??""))}"${r.invalid[field]?' aria-invalid="true" style="border:2px solid #b91c1c"':""}>`;
 }
 function renderOrderSummary(){
   const linked=currentOrder.filter(r=>r.master).length,pending=currentOrder.filter(r=>!r.master).length,missing=currentOrder.filter(r=>r.master&&(r.cpm===null||r.stock===null)).length;
@@ -2296,13 +2330,15 @@ function renderOrderTable(){
       const v=num(x.value),integer=field==="theoretical"||field==="real";
       const invalid=x.validity.badInput||(x.value!==""&&(v===null||v<0||(integer&&!Number.isInteger(v))));
       r.invalid[field]=invalid;x.setCustomValidity(invalid?(integer?"Ingresa una cantidad entera no negativa.":"Ingresa una cantidad no negativa."):"");
-      if(invalid)return;
+      r.invalidRaw??={};if(invalid){r.invalidRaw[field]=x.value;x.setAttribute("aria-invalid","true");x.style.border="2px solid #b91c1c";saveOrderDraft();renderOrderValidation();return;}
+      delete r.invalidRaw[field];x.removeAttribute("aria-invalid");x.style.border="";
       setOrderManual(r,field,v);
       const tr=x.closest("tr");for(const target of ["theoretical","real"]){const input=tr.querySelector(`[data-field="${target}"]`);if(input&&input!==x&&!r.invalid[target])input.value=r[target]??"";const display=tr.querySelector(`[data-order-display="${target}"]`);if(display)display.textContent=r[target]===null?"":fmt(r[target],0);}
-      renderOrderSummary();
+      renderOrderSummary();saveOrderDraft();renderOrderValidation();
       const status=tr.cells[2],reason=orderReason(r);status.textContent=reason||"Vinculado";status.className=orderNeedsReview(r)?"result-diff":"result-ok";
     };
   });
+  renderOrderValidation();
   $("orderOutside").innerHTML=orderUnlinkedMaster.map(r=>`<tr><td>${esc(r.product)}</td><td>${esc(r.bodega)}</td><td>${fmt(r.cpm)}</td><td>${fmt(r.stock)}</td><td>${esc(r.detail)}</td></tr>`).join("")||'<tr><td colspan="5">Sin productos pendientes en este listado.</td></tr>';
 }
 function orderWorkbookRows(wb,items){
@@ -2354,7 +2390,7 @@ function fillOrderWorkbook(wb,items,date){
 async function exportOrder(){
   const e=orderEligibility();if(!e.ok)return alert(e.msg);
   if(!currentOrder.length||orderPreparedDate!==e.date)return alert("Primero prepara el pedido del período actual.");
-  if(currentOrder.some(r=>Object.values(r.invalid||{}).some(Boolean))||[...document.querySelectorAll(".order-input")].some(x=>!x.checkValidity()))return alert("Revisa las cantidades ingresadas: no se admiten valores negativos; las solicitudes deben ser enteras.");
+  saveOrderDraft();const errors=renderOrderValidation();if(errors.length){focusOrderError(errors);return alert("Revisa "+errors.length+" casilla(s). Primera: "+errors[0].product+" · "+ORDER_FIELD_LABELS[errors[0].field]+". El borrador se conserva; las cantidades no pueden ser negativas y las solicitudes deben ser enteras.");}
   const pending=currentOrder.filter(orderNeedsReview).length;
   if((pending||orderUnlinkedMaster.length)&&!confirm(`Hay ${pending} líneas con pendientes y ${orderUnlinkedMaster.length} productos ABG sin vínculo seguro. El Excel conservará todas las líneas oficiales; las cantidades desconocidas quedarán vacías y marcadas en amarillo. Los productos sin línea oficial se mantienen en la revisión del portal. ¿Descargar de todos modos?`))return;
   try{await ensureExcelJS()}catch{return alert("No se pudo cargar el módulo Excel para generar el pedido. Revisa la conexión e inténtalo nuevamente.")}
@@ -2986,7 +3022,7 @@ $("addAnnualGeneralDate").onclick=()=>{const y=$("annualYear").value;annualDraft
 $("saveAnnualConfig").onclick=saveAnnualConfiguration;
 
 $("generalInventoryBtn").onclick=()=>{$("tens1").value=participants.tens1;$("tens2").value=participants.tens2;$("tens3").value=participants.tens3;$("qfName").value=participants.qf;renderGeneralCalendar();renderGeneralHistory();$("generalInventoryDialog").showModal()};$("addGeneralDate").onclick=()=>{generalDates.push({date:todayISO(),status:"Programado"});save(STORAGE.generalDates,generalDates);renderGeneralCalendar()};$("generateGeneral").onclick=generateGeneral;$("generalCompletedFile").onchange=async e=>{if(e.target.files[0])await importGeneral(e.target.files[0]);e.target.value=""};
-$("ordersBtn").onclick=()=>{const e=orderEligibility();$("orderStatus").textContent=e.msg;renderOrderTable();renderOrderHistory();$("ordersDialog").showModal()};$("prepareOrder").onclick=prepareOrder;$("exportOrder").onclick=exportOrder;$("orderSearch").oninput=renderOrderTable;$("orderFilter").onchange=renderOrderTable;
+$("ordersBtn").onclick=()=>{const e=orderEligibility();$("orderStatus").textContent=e.msg;if(!currentOrder.length){const d=load(STORAGE.orderDraft,null);if(d?.items?.length)try{restoreOrderDraft(d)}catch(err){$("orderDraftStatus").textContent="No se pudo recuperar el borrador: "+err.message}}renderOrderTable();renderOrderHistory();$("ordersDialog").showModal()};$("orderDraftDownload").onclick=downloadOrderDraft;$("orderDraftImport").onchange=async e=>{if(e.target.files[0])await importOrderDraft(e.target.files[0]);e.target.value=""};$("prepareOrder").onclick=prepareOrder;$("exportOrder").onclick=exportOrder;$("orderSearch").oninput=renderOrderTable;$("orderFilter").onchange=renderOrderTable;
 $("tracerReportBtn").onclick=openTracerReport;$("generateTracerReport").onclick=exportTracerReport;$("expiriesBtn").onclick=()=>{renderExpiries();$("expiriesDialog").showModal()};$("saveExpiry").onclick=saveExpiry;$("exceptionsBtn").onclick=()=>{renderExceptions();$("exceptionsDialog").showModal()};$("exportManagementBtn").onclick=exportManagement;
 $("searchInput").oninput=()=>{activeQuick="";renderTable()};$("programFilter").onchange=()=>{activeQuick="";renderTable()};$("stateFilter").onchange=()=>{activeQuick="";renderTable()};$("productTypeFilter").onchange=()=>{activeQuick="";renderTable()};$("adminCategoryFilter").onchange=()=>{activeQuick="";renderTable()};$("adminDetailFilter").oninput=()=>{activeQuick="";renderTable()};$("clearFilters").onclick=()=>{$("searchInput").value="";$("programFilter").value="";$("stateFilter").value="";$("productTypeFilter").value="";$("adminCategoryFilter").value="";$("adminDetailFilter").value="";activeQuick="";renderTable()};
 $("saveMedicineClassification").onclick=saveMedicineClassification;document.querySelectorAll(".inventory-reason").forEach(cb=>cb.addEventListener("change",()=>{$("inventoryOtherReasonWrap").style.display=document.querySelector(".inventory-reason[value=\"Otro\"]").checked?"block":"none"}));
