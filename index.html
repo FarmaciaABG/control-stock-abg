@@ -1460,7 +1460,7 @@ body{padding-left:0!important}
     <div id="orderStatus" class="info-strip"></div>
     <div class="button-row wrap"><button type="button" id="prepareOrder" class="good-btn">Preparar pedido</button><button type="button" id="exportOrder" class="secondary">Descargar pedido</button></div>
     <div id="orderAudit" class="info-strip" role="status"></div>
-    <p class="muted">Completa los campos vacíos manualmente si falta el vínculo o algún dato. Con CPM y stock ingresados se sugiere la solicitud teórica, que también puedes ajustar.</p>
+    <p class="muted">Puedes ajustar el stock de todos los productos para este pedido; no se modifica el stock Rayen guardado. Completa también los campos vacíos si falta información. La solicitud teórica se recalcula automáticamente.</p>
     <div class="button-row wrap"><label>Buscar producto<input id="orderSearch" type="search" placeholder="Nombre o glosa"></label><label>Mostrar<select id="orderFilter"><option value="all">Todas las líneas</option><option value="pending">Pendientes de revisión</option><option value="linked">Vinculadas al maestro</option></select></label></div>
     <div class="table-wrap"><table><thead><tr><th>Hoja</th><th>Producto oficial / ABG</th><th>Estado del cruce / datos</th><th>CPM 3M</th><th>Stock</th><th>Solicitud teórica</th><th>Solicitud real</th></tr></thead><tbody id="orderTable"></tbody></table></div>
     <details><summary>Productos ABG sin vínculo seguro a una línea oficial (revisar aparte)</summary><div class="table-wrap"><table><thead><tr><th>Producto ABG</th><th>Glosa bodega</th><th>CPM 3M</th><th>Stock</th><th>Observación</th></tr></thead><tbody id="orderOutside"></tbody></table></div></details>
@@ -2238,7 +2238,7 @@ function buildOrderRows(catalog,templateRows){
     const cpm=Number.isFinite(c)&&c>=0?c:null,stock=Number.isFinite(s)&&s>=0?s:null;
     const missing=!m||cpm===null||stock===null;
     const theoretical=missing?null:Math.max(0,Math.round(cpm*1.15-stock));
-    return {...line,status,detail,master:m?.glosaABG??null,cpm,stock,theoretical,real:theoretical,missing,editable:{cpm:cpm===null,stock:stock===null,theoretical:missing,real:true},manual:{},invalid:{}};
+    return {...line,status,detail,master:m?.glosaABG??null,cpm,stock,theoretical,real:theoretical,missing,editable:{cpm:cpm===null,stock:true,theoretical:missing,real:true},manual:{},invalid:{}};
   });
   const outside=catalog.filter(m=>!linked.has(norm(m.glosaABG))).map(m=>({
     product:m.glosaABG,bodega:m.glosaBodega||"",cpm:cpm3(m),stock:stockFor(m),
@@ -2257,12 +2257,14 @@ function prepareOrder(){
     $("orderSearch").value="";$("orderFilter").value="all";renderOrderTable();
   }catch(err){alert(err.message)}
 }
+function orderNeedsReview(r){return r.status!=="Vinculado"||r.cpm===null||r.stock===null||r.real===null}
 function orderReason(r){
-  const manual=Object.keys(r.manual||{}).some(k=>k!=="real"&&r.manual[k]!==null)?" · Datos ingresados manualmente":"";
+  const edits=Object.keys(r.manual||{}).filter(k=>k!=="real"&&r.manual[k]!==null);
+  const manual=edits.length?(edits.length===1&&edits[0]==="stock"?" · Stock ajustado para este pedido":" · Datos ingresados manualmente"):"";
   if(r.status!=="Vinculado")return r.status+". "+r.detail+manual;
   const missing=[];if(r.cpm===null)missing.push("Sin consumo");if(r.stock===null)missing.push("Sin stock cargado");
   if(r.real===null)missing.push("Sin solicitud real");
-  return missing.join(" · ")+(manual?(missing.length?manual:"Datos ingresados manualmente"):"");
+  return missing.join(" · ")+(manual?(missing.length?manual:manual.slice(3)):"");
 }
 function setOrderManual(r,field,value){
   r.manual[field]=value;r[field]=value;
@@ -2272,12 +2274,12 @@ function setOrderManual(r,field,value){
   if(field!=="real"&&!Object.prototype.hasOwnProperty.call(r.manual,"real"))r.real=r.theoretical;
 }
 function orderFieldCell(r,i,field,label){
-  if(!r.editable[field])return fmt(r[field],field==="theoretical"?0:1);
+  if(!r.editable[field])return `<span data-order-display="${field}">${r[field]===null?"":fmt(r[field],field==="theoretical"?0:1)}</span>`;
   const step=field==="cpm"||field==="stock"?"any":"1";
   return `<input class="order-input" aria-label="${label} de ${esc(r.product)}" data-i="${i}" data-field="${field}" type="number" min="0" step="${step}" value="${r[field]??""}"${r.invalid[field]?' aria-invalid="true"':""}>`;
 }
 function renderOrderSummary(){
-  const linked=currentOrder.filter(r=>r.master).length,pending=currentOrder.filter(r=>!r.master).length,missing=currentOrder.filter(r=>r.master&&r.missing).length;
+  const linked=currentOrder.filter(r=>r.master).length,pending=currentOrder.filter(r=>!r.master).length,missing=currentOrder.filter(r=>r.master&&(r.cpm===null||r.stock===null)).length;
   $("orderAudit").textContent=currentOrder.length?`${currentOrder.length} líneas de plantilla · ${linked} vinculadas · ${pending} por revisar cruce · ${missing} vinculadas sin datos · ${orderUnlinkedMaster.length} productos ABG sin vínculo seguro.`:"Prepara el pedido para revisar todas las líneas.";
 }
 function renderOrderTable(){
@@ -2285,8 +2287,8 @@ function renderOrderTable(){
   const q=orderKey($("orderSearch").value),f=$("orderFilter").value;
   $("orderTable").innerHTML=currentOrder.map((r,i)=>({r,i})).filter(({r})=>
     (!q||orderKey([r.product,r.master,...r.candidates].join(" ")).includes(q))&&
-    (f==="all"||f==="linked"&&r.master||f==="pending"&&(r.missing||r.real===null))
-  ).map(({r,i})=>`<tr><td>${esc(r.sheet)}</td><td>${esc(r.product)}<div class="muted">${r.master?esc(r.master):""}</div></td><td class="${orderReason(r)?"result-diff":"result-ok"}">${esc(orderReason(r)||"Vinculado")}</td><td>${orderFieldCell(r,i,"cpm","CPM 3M")}</td><td>${orderFieldCell(r,i,"stock","Stock")}</td><td>${orderFieldCell(r,i,"theoretical","Solicitud teórica")}</td><td>${orderFieldCell(r,i,"real","Solicitud real")}</td></tr>`).join("")||'<tr><td colspan="7">Sin líneas en esta vista.</td></tr>';
+    (f==="all"||f==="linked"&&r.master||f==="pending"&&orderNeedsReview(r))
+  ).map(({r,i})=>`<tr><td>${esc(r.sheet)}</td><td>${esc(r.product)}<div class="muted">${r.master?esc(r.master):""}</div></td><td class="${orderNeedsReview(r)?"result-diff":"result-ok"}">${esc(orderReason(r)||"Vinculado")}</td><td>${orderFieldCell(r,i,"cpm","CPM 3M")}</td><td>${orderFieldCell(r,i,"stock","Stock")}</td><td>${orderFieldCell(r,i,"theoretical","Solicitud teórica")}</td><td>${orderFieldCell(r,i,"real","Solicitud real")}</td></tr>`).join("")||'<tr><td colspan="7">Sin líneas en esta vista.</td></tr>';
   document.querySelectorAll(".order-input").forEach(x=>{
     const r=currentOrder[Number(x.dataset.i)],field=x.dataset.field;
     if(r.invalid[field])x.setCustomValidity("Revisa esta cantidad.");
@@ -2296,8 +2298,9 @@ function renderOrderTable(){
       r.invalid[field]=invalid;x.setCustomValidity(invalid?(integer?"Ingresa una cantidad entera no negativa.":"Ingresa una cantidad no negativa."):"");
       if(invalid)return;
       setOrderManual(r,field,v);
-      const tr=x.closest("tr");for(const target of ["theoretical","real"]){const input=tr.querySelector(`[data-field="${target}"]`);if(input&&input!==x&&!r.invalid[target])input.value=r[target]??"";}
-      const status=tr.cells[2],reason=orderReason(r);status.textContent=reason||"Vinculado";status.className=reason?"result-diff":"result-ok";
+      const tr=x.closest("tr");for(const target of ["theoretical","real"]){const input=tr.querySelector(`[data-field="${target}"]`);if(input&&input!==x&&!r.invalid[target])input.value=r[target]??"";const display=tr.querySelector(`[data-order-display="${target}"]`);if(display)display.textContent=r[target]===null?"":fmt(r[target],0);}
+      renderOrderSummary();
+      const status=tr.cells[2],reason=orderReason(r);status.textContent=reason||"Vinculado";status.className=orderNeedsReview(r)?"result-diff":"result-ok";
     };
   });
   $("orderOutside").innerHTML=orderUnlinkedMaster.map(r=>`<tr><td>${esc(r.product)}</td><td>${esc(r.bodega)}</td><td>${fmt(r.cpm)}</td><td>${fmt(r.stock)}</td><td>${esc(r.detail)}</td></tr>`).join("")||'<tr><td colspan="5">Sin productos pendientes en este listado.</td></tr>';
@@ -2332,6 +2335,7 @@ function fillOrderWorkbook(wb,items,date){
   rows.forEach(({ws,row,x})=>{
     ws.getCell(row,3).value=x.cpm;ws.getCell(row,3).numFmt="0.0";
     ws.getCell(row,4).value=x.stock;
+    if(Object.prototype.hasOwnProperty.call(x.manual||{},"stock"))ws.getCell(row,4).note="Stock ajustado manualmente para este pedido; no modifica el saldo Rayen guardado."
     // CPM sin redondeo intermedio; resultado íntegro igual al mostrado en el portal.
     ws.getCell(row,5).value=x.theoretical===null?null:Object.prototype.hasOwnProperty.call(x.manual||{},"theoretical")?x.theoretical:{formula:`IF(COUNT(C${row}:D${row})=2,MAX(0,ROUND(C${row}*1.15-D${row},0)),"")`,result:x.theoretical};
     ws.getCell(row,6).value=x.real;
@@ -2340,7 +2344,7 @@ function fillOrderWorkbook(wb,items,date){
     if(reason){
       const cell=ws.getCell(row,6);
       cell.note=reason+(Object.prototype.hasOwnProperty.call(x.manual||{},"real")&&x.real!==null?" · Solicitud real ingresada manualmente.":x.real===null?" · Sin cantidad calculada/confirmada.":" · Solicitud sugerida con los datos disponibles.");
-      cell.fill={type:"pattern",pattern:"solid",fgColor:{argb:"FFFFF2CC"}};
+      if(orderNeedsReview(x))cell.fill={type:"pattern",pattern:"solid",fgColor:{argb:"FFFFF2CC"}};
       ws.getCell(row,2).note=reason;
     }
   });
@@ -2351,7 +2355,7 @@ async function exportOrder(){
   const e=orderEligibility();if(!e.ok)return alert(e.msg);
   if(!currentOrder.length||orderPreparedDate!==e.date)return alert("Primero prepara el pedido del período actual.");
   if(currentOrder.some(r=>Object.values(r.invalid||{}).some(Boolean))||[...document.querySelectorAll(".order-input")].some(x=>!x.checkValidity()))return alert("Revisa las cantidades ingresadas: no se admiten valores negativos; las solicitudes deben ser enteras.");
-  const pending=currentOrder.filter(r=>orderReason(r)).length;
+  const pending=currentOrder.filter(orderNeedsReview).length;
   if((pending||orderUnlinkedMaster.length)&&!confirm(`Hay ${pending} líneas con pendientes y ${orderUnlinkedMaster.length} productos ABG sin vínculo seguro. El Excel conservará todas las líneas oficiales; las cantidades desconocidas quedarán vacías y marcadas en amarillo. Los productos sin línea oficial se mantienen en la revisión del portal. ¿Descargar de todos modos?`))return;
   try{await ensureExcelJS()}catch{return alert("No se pudo cargar el módulo Excel para generar el pedido. Revisa la conexión e inténtalo nuevamente.")}
   try{
