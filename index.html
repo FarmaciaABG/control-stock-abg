@@ -1480,7 +1480,7 @@ body{padding-left:0!important}
   <form method="dialog">
     <div class="dialog-head"><div><h3>Pedidos mensuales a bodega</h3><p>Fechas 2026: 17/09 · 16/10 · 13/11 · 18/12. Se habilita 3 días antes.</p></div><button value="close" class="secondary">Cerrar</button></div>
     <div id="orderStatus" class="info-strip"></div>
-    <div class="button-row wrap"><button type="button" id="prepareOrder" class="good-btn">Preparar pedido</button><button type="button" id="exportOrder" class="secondary">Descargar pedido</button></div>
+    <div class="button-row wrap"><button type="button" id="prepareOrder" class="good-btn">Preparar pedido</button><button type="button" id="exportOrder" class="secondary">Descargar pedido</button><button type="button" id="exportOrderCSV" class="secondary">Descargar respaldo CSV</button></div>
     <div id="orderAudit" class="info-strip" role="status"></div>
     <div id="orderDraftStatus" class="muted" role="status"></div><div id="orderValidation" class="info-strip result-diff" role="alert" hidden></div>
     <div class="button-row wrap"><button type="button" id="orderDraftDownload" class="secondary">Respaldar borrador</button><label>Recuperar borrador<input id="orderDraftImport" type="file" accept=".json,application/json"></label></div>
@@ -2363,114 +2363,100 @@ function renderOrderTable(){
   renderOrderValidation();
   $("orderOutside").innerHTML=orderUnlinkedMaster.map(r=>`<tr><td>${esc(r.product)}</td><td>${esc(r.bodega)}</td><td>${fmt(r.cpm)}</td><td>${fmt(r.stock)}</td><td>${esc(r.detail)}</td></tr>`).join("")||'<tr><td colspan="5">Sin productos pendientes en este listado.</td></tr>';
 }
+const ORDER_EXCEL_HEADERS=["TIPO","PRODUCTO","CONSUMO MENSUAL","STOCK ACTUAL","SOLICITUD TEORICA","SOLICITUD REAL","ENTREGA DE BODEGA"];
+function orderSheetValue(ws,r,c){
+  return ws[XLSX.utils.encode_cell({r:r-1,c:c-1})]?.v??null;
+}
 function orderWorkbookRows(wb,items){
-  // Validar el contenido y orden completos antes de modificar el Excel.
   const result=[];
   ORDER_SHEETS.forEach(sh=>{
-    const ws=wb.getWorksheet(sh);
-    if(!ws)throw new Error("Falta la hoja "+sh+" en la plantilla Excel.");
+    const ws=wb.Sheets[sh];
+    if(!ws||!ws["!ref"])throw Error("Falta la hoja "+sh+" en la plantilla Excel.");
     const expected=items.filter(r=>r.sheet===sh),actual=[];
-    for(let row=6;row<=ws.rowCount;row++){
-      const p=String(ws.getCell(row,2).value??"").trim();
-      if(p)actual.push({row,product:p,type:String(ws.getCell(row,1).value??"").trim()});
+    const end=XLSX.utils.decode_range(ws["!ref"]).e.r+1;
+    for(let row=6;row<=end;row++){
+      const product=String(orderSheetValue(ws,row,2)??"").trim();
+      if(product)actual.push({row,product,type:String(orderSheetValue(ws,row,1)??"").trim()});
     }
-    if(actual.length!==expected.length)throw new Error("Plantilla JSON y Excel no coinciden en número de productos de "+sh+".");
+    if(actual.length!==expected.length)throw Error("Plantilla JSON y Excel no coinciden en número de productos de "+sh+".");
     actual.forEach((a,i)=>{
       const x=expected[i];
-      if(a.product!==x.product||a.type!==String(x.type??"").trim())throw new Error("Plantilla JSON y Excel no coinciden en "+sh+", fila "+a.row+".");
-      result.push({ws,row:a.row,x});
+      if(a.product!==x.product||a.type!==String(x.type??"").trim())throw Error("Plantilla JSON y Excel no coinciden en "+sh+", fila "+a.row+".");
+      result.push({sheet:sh,row:a.row,x});
     });
   });
-  if(result.length!==items.length)throw new Error("Hay líneas del pedido que no corresponden a las hojas oficiales.");
+  if(result.length!==items.length)throw Error("Hay líneas del pedido que no corresponden a las hojas oficiales.");
   return result;
 }
-function fillOrderWorkbook(source,items,date){
-  // No reserializar las tablas/validaciones/protecciones heredadas del archivo oficial:
-  // ExcelJS 4.4 reduce algunas tablas de 7 a 5 columnas, lo que Excel repara.
-  const rows=orderWorkbookRows(source,items);
-  const wb=new ExcelJS.Workbook();
+function buildCompatibleOrderWorkbook(source,items,date){
+  const rows=orderWorkbookRows(source,items),wb=XLSX.utils.book_new();
   const [y,m,d]=date.split("-").map(Number);
-  const clone=v=>JSON.parse(JSON.stringify(v));
-  const imageIds=new Map();
-  ORDER_SHEETS.forEach(sh=>{
-    const src=source.getWorksheet(sh), sheetRows=rows.filter(r=>r.ws===src);
-    const last=sheetRows[sheetRows.length-1].row;
-    const ws=wb.addWorksheet(sh,{views:[{state:"frozen",ySplit:5}],pageSetup:{orientation:"landscape",fitToPage:true,fitToWidth:1,fitToHeight:0,printTitlesRow:"5:5",printArea:"A1:G"+last}});
-    for(let col=1;col<=7;col++)ws.getColumn(col).width=src.getColumn(col).width||15;
-    for(let row=1;row<=last;row++){
-      const original=src.getRow(row);if(original.height)ws.getRow(row).height=original.height;
-      for(let col=1;col<=7;col++){
-        const from=src.getCell(row,col),to=ws.getCell(row,col);
-        to.style=clone(from.style||{});
-        // Solo texto/valores de encabezado y glosas, sin arrastrar fórmulas ni enlaces.
-        if((row<=5||col<=2)&&(!from.isMerged||from.master===from)){
-          if(typeof from.value==="string"||typeof from.value==="number")to.value=from.value;
-        }
-      }
-    }
-    ["B2:D3","F2:G2","A1:A4","F3:G3"].forEach(range=>ws.mergeCells(range));
-    // Conservar logo de la plantilla sin arrastrar sus relaciones ni nombres definidos.
-    for(const image of src.getImages()){
-      const media=source.getImage(image.imageId);
-      if(!media?.buffer||!["png","jpeg","gif"].includes(media.extension))continue;
-      if(!imageIds.has(image.imageId))imageIds.set(image.imageId,wb.addImage({buffer:media.buffer,extension:media.extension}));
-      const range=image.range;
-      if(range.tl&&range.br)ws.addImage(imageIds.get(image.imageId),{tl:{col:range.tl.col,row:range.tl.row},br:{col:range.br.col,row:range.br.row},editAs:"oneCell"});
-      else if(range.tl&&range.ext)ws.addImage(imageIds.get(image.imageId),{tl:{col:range.tl.col,row:range.tl.row},ext:range.ext,editAs:"oneCell"});
-    }
-    ws.getCell("F3").value=new Date(Date.UTC(y,m-1,d));ws.getCell("F3").numFmt="dd-mm-yyyy";
-    ws.autoFilter="A5:G"+last;
+  for(const sh of ORDER_SHEETS){
+    const original=source.Sheets[sh],sheetRows=rows.filter(x=>x.sheet===sh);
+    const grid=Array.from({length:sheetRows[sheetRows.length-1].row},()=>Array(7).fill(null));
+    grid[1][1]=String(orderSheetValue(original,2,2)||"Pedidos a Bodega comunal");
+    grid[1][4]=String(orderSheetValue(original,2,5)||"Establecimiento:");
+    grid[1][5]=String(orderSheetValue(original,2,6)||"Cesfam Arturo Baeza G.");
+    grid[2][4]=String(orderSheetValue(original,3,5)||"Fecha:");
+    grid[2][5]=Math.round((Date.UTC(y,m-1,d)-Date.UTC(1899,11,30))/86400000);
+    grid[4]=ORDER_EXCEL_HEADERS.slice();
     for(const {row,x} of sheetRows){
-      ws.getCell(row,3).value=x.cpm;ws.getCell(row,3).numFmt="0.0";
-      ws.getCell(row,4).value=x.stock;
-      if(Object.prototype.hasOwnProperty.call(x.manual||{},"stock"))ws.getCell(row,4).note="Stock ajustado manualmente para este pedido; no modifica el saldo Rayen guardado.";
-      ws.getCell(row,5).value=x.theoretical===null?null:Object.prototype.hasOwnProperty.call(x.manual||{},"theoretical")?x.theoretical:{formula:`IF(COUNT(C${row}:D${row})=2,MAX(0,ROUND(C${row}*1.15-D${row},0)),"")`,result:x.theoretical};
-      ws.getCell(row,6).value=x.real;
-      ws.getCell(row,7).value=null;
-      const reason=orderReason(x);
-      if(reason){
-        ws.getCell(row,2).note=reason;
-        ws.getCell(row,6).note=reason+(x.real===null?" · Sin cantidad calculada/confirmada.":" · Revisar cantidad según los datos disponibles.");
-        if(orderNeedsReview(x))ws.getCell(row,6).fill={type:"pattern",pattern:"solid",fgColor:{argb:"FFFFF2CC"}};
-      }
+      grid[row-1]=[x.type,x.product,x.cpm,x.stock,x.theoretical,x.real,null];
     }
-  });
-  wb.calcProperties.fullCalcOnLoad=true;
+    const ws=XLSX.utils.aoa_to_sheet(grid);
+    ws.F3.z="dd-mm-yyyy";
+    ws["!ref"]="A1:G"+grid.length;
+    ws["!merges"]=["B2:D3","F2:G2","A1:A4","F3:G3"].map(XLSX.utils.decode_range);
+    ws["!cols"]=[{wch:18},{wch:65},{wch:19},{wch:17},{wch:20},{wch:18},{wch:22}];
+    ws["!autofilter"]={ref:"A5:G"+grid.length};
+    // Libro nuevo, sin metadatos heredados, gráficos, tablas, VML, notas ni fórmulas.
+    XLSX.utils.book_append_sheet(wb,ws,sh);
+  }
   return wb;
 }
-async function verifyOrderExport(output,items){
-  const check=new ExcelJS.Workbook();await check.xlsx.load(output);
-  if(check.worksheets.length!==ORDER_SHEETS.length)throw Error("El Excel generado no contiene las dos hojas oficiales.");
+function verifyOrderExport(output,items){
+  const check=XLSX.read(output,{type:"array"});
+  if(JSON.stringify(check.SheetNames)!==JSON.stringify(ORDER_SHEETS))throw Error("El Excel generado no contiene las dos hojas oficiales.");
   const rows=orderWorkbookRows(check,items);
-  for(const {ws,row,x} of rows){
+  for(const {sheet,row,x} of rows){
+    const ws=check.Sheets[sheet];
     for(const [col,field] of [[3,"cpm"],[4,"stock"],[5,"theoretical"],[6,"real"]]){
-      const value=ws.getCell(row,col).value,actual=value&&typeof value==="object"&&"formula" in value?value.result:value;
-      // ExcelJS omite el resultado 0 al releer una fórmula, aunque lo escribe en XML.
-      const zeroFormula=col===5&&x[field]===0&&value?.formula===`IF(COUNT(C${row}:D${row})=2,MAX(0,ROUND(C${row}*1.15-D${row},0)),"")`&&actual===undefined;
-      if(!zeroFormula&&(actual??null)!==(x[field]??null))throw Error("No se verificó "+field+" de "+x.product+". Se conservó el borrador.");
+      if(orderSheetValue(ws,row,col)!==(x[field]??null))throw Error("No se verificó "+field+" de "+x.product+". Se conservó el borrador.");
     }
   }
+}
+function downloadOrderBlob(blob,name){
+  const url=URL.createObjectURL(blob),a=document.createElement("a");
+  a.href=url;a.download=name;document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),60000);
+}
+function exportOrderCSV(){
+  if(!currentOrder.length)return alert("Primero recupera o prepara un pedido.");
+  saveOrderDraft();const invalid=renderOrderValidation();
+  if(invalid.length){focusOrderError(invalid);return alert("Revisa las cantidades marcadas antes de exportar el CSV.");}
+  const field=v=>{if(v===null||v===undefined)return "";if(typeof v==="number")return String(v).replace(".",",");const s=String(v);return '"'+(/^[=+@-]/.test(s)?"'":"")+s.replace(/"/g,'""')+'"';};
+  const rows=[["HOJA",...ORDER_EXCEL_HEADERS,"REVISIÓN"],...currentOrder.map(x=>[x.sheet,x.type,x.product,x.cpm,x.stock,x.theoretical,x.real,null,orderReason(x)||"Vinculado"])];
+  const csv="\uFEFF"+rows.map(r=>r.map(field).join(";")).join("\r\n");
+  downloadOrderBlob(new Blob([csv],{type:"text/csv;charset=utf-8"}),`Pedido_Farmacia_ABG_${orderPreparedDate}_respaldo.csv`);
 }
 async function exportOrder(){
   const e=orderEligibility();if(!e.ok)return alert(e.msg);
   if(!currentOrder.length||orderPreparedDate!==e.date)return alert("Primero prepara el pedido del período actual.");
-  saveOrderDraft();const errors=renderOrderValidation();if(errors.length){focusOrderError(errors);return alert("Revisa "+errors.length+" casilla(s). Primera: "+errors[0].product+" · "+ORDER_FIELD_LABELS[errors[0].field]+". El borrador se conserva; las cantidades no pueden ser negativas y las solicitudes deben ser enteras.");}
-  const pending=currentOrder.filter(orderNeedsReview).length;
-  if((pending||orderUnlinkedMaster.length)&&!confirm(`Hay ${pending} líneas con pendientes y ${orderUnlinkedMaster.length} productos ABG sin vínculo seguro. El Excel conservará todas las líneas oficiales; las cantidades desconocidas quedarán vacías y marcadas en amarillo. Los productos sin línea oficial se mantienen en la revisión del portal. ¿Descargar de todos modos?`))return;
-  try{await ensureExcelJS()}catch{return alert("No se pudo cargar el módulo Excel para generar el pedido. Revisa la conexión e inténtalo nuevamente.")}
+  saveOrderDraft();const errors=renderOrderValidation();if(errors.length){focusOrderError(errors);return alert("Revisa "+errors.length+" casilla(s). Primera: "+errors[0].product+" · "+ORDER_FIELD_LABELS[errors[0].field]+". El borrador se conserva.");}
+  const pending=currentOrder.filter(orderNeedsReview).length,unlinked=orderUnlinkedMaster.length;
+  if((pending||unlinked)&&!confirm(`Hay ${pending} líneas con pendientes y ${unlinked} productos ABG sin vínculo seguro. El Excel compatible conservará todas las líneas oficiales y las cantidades desconocidas quedarán vacías. Los motivos se mantienen en el portal y el CSV de respaldo. ¿Descargar de todos modos?`))return;
+  const items=JSON.parse(JSON.stringify(currentOrder));
   try{
+    await ensureSheetJS();
     const response=await fetch("./pedido_template.xlsx",{cache:"no-store"});
-    if(!response.ok)throw new Error("No se pudo abrir pedido_template.xlsx");
-    const wb=new ExcelJS.Workbook();await wb.xlsx.load(await response.arrayBuffer());
-    const orderItems=JSON.parse(JSON.stringify(currentOrder));
-    const clean=fillOrderWorkbook(wb,orderItems,e.date);
-    const output=await clean.xlsx.writeBuffer();
-    await verifyOrderExport(output,orderItems);
-    const blob=new Blob([output],{type:"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"});
-    const a=document.createElement("a");a.href=URL.createObjectURL(blob);a.download=`Pedido_Farmacia_ABG_${e.date}.xlsx`;a.click();URL.revokeObjectURL(a.href);
-    ordersHistory.unshift({type:"mensual",date:new Date().toISOString(),scheduled:e.date,status:pending||orderUnlinkedMaster.length?"Generado con pendientes":"Generado",items:currentOrder.length,pending,unlinkedMaster:orderUnlinkedMaster.length});
+    if(!response.ok)throw Error("No se pudo abrir pedido_template.xlsx");
+    const source=XLSX.read(await response.arrayBuffer(),{type:"array"});
+    const wb=buildCompatibleOrderWorkbook(source,items,e.date);
+    const output=XLSX.write(wb,{bookType:"xlsx",type:"array",compression:true});
+    verifyOrderExport(output,items);
+    downloadOrderBlob(new Blob([output],{type:"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"}),`Pedido_Farmacia_ABG_${e.date}_compatible.xlsx`);
+    ordersHistory.unshift({type:"mensual",date:new Date().toISOString(),scheduled:e.date,status:pending||unlinked?"Generado con pendientes":"Generado",items:items.length,pending,unlinkedMaster:unlinked});
     save(STORAGE.orders,ordersHistory);renderOrderHistory();renderAlerts();
-  }catch(err){console.error(err);alert("No fue posible generar la plantilla oficial del pedido: "+err.message)}
+  }catch(err){console.error(err);alert("No fue posible generar el Excel compatible: "+err.message+". El borrador se conserva. Puedes usar Descargar respaldo CSV.")}
 }
 function renderOrderHistory(){$("orderHistory").innerHTML=ordersHistory.filter(x=>x.type==="mensual").slice(0,6).map(x=>`<div class="history-card"><strong>${new Date(x.scheduled+"T00:00:00").toLocaleDateString("es-CL")}</strong> · ${esc(x.status)} · ${x.items||0} líneas</div>`).join("")||'<div class="history-card">Sin pedidos mensuales generados.</div>'}
 
@@ -3088,7 +3074,7 @@ $("addAnnualGeneralDate").onclick=()=>{const y=$("annualYear").value;annualDraft
 $("saveAnnualConfig").onclick=saveAnnualConfiguration;
 
 $("generalInventoryBtn").onclick=()=>{$("tens1").value=participants.tens1;$("tens2").value=participants.tens2;$("tens3").value=participants.tens3;$("qfName").value=participants.qf;renderGeneralCalendar();renderGeneralHistory();$("generalInventoryDialog").showModal()};$("addGeneralDate").onclick=()=>{generalDates.push({date:todayISO(),status:"Programado"});save(STORAGE.generalDates,generalDates);renderGeneralCalendar()};$("generateGeneral").onclick=generateGeneral;$("generalCompletedFile").onchange=async e=>{if(e.target.files[0])await importGeneral(e.target.files[0]);e.target.value=""};
-$("ordersBtn").onclick=()=>{const e=orderEligibility();$("orderStatus").textContent=e.msg;if(!currentOrder.length){const d=load(STORAGE.orderDraft,null);if(d?.items?.length)try{restoreOrderDraft(d)}catch(err){$("orderDraftStatus").textContent="No se pudo recuperar el borrador: "+err.message}}renderOrderTable();renderOrderHistory();$("ordersDialog").showModal()};$("orderDraftDownload").onclick=downloadOrderDraft;$("orderDraftImport").onchange=async e=>{if(e.target.files[0])await importOrderDraft(e.target.files[0]);e.target.value=""};$("prepareOrder").onclick=prepareOrder;$("exportOrder").onclick=exportOrder;$("orderSearch").oninput=renderOrderTable;$("orderFilter").onchange=renderOrderTable;
+$("ordersBtn").onclick=()=>{const e=orderEligibility();$("orderStatus").textContent=e.msg;if(!currentOrder.length){const d=load(STORAGE.orderDraft,null);if(d?.items?.length)try{restoreOrderDraft(d)}catch(err){$("orderDraftStatus").textContent="No se pudo recuperar el borrador: "+err.message}}renderOrderTable();renderOrderHistory();$("ordersDialog").showModal()};$("orderDraftDownload").onclick=downloadOrderDraft;$("orderDraftImport").onchange=async e=>{if(e.target.files[0])await importOrderDraft(e.target.files[0]);e.target.value=""};$("prepareOrder").onclick=prepareOrder;$("exportOrder").onclick=exportOrder;$("exportOrderCSV").onclick=exportOrderCSV;$("orderSearch").oninput=renderOrderTable;$("orderFilter").onchange=renderOrderTable;
 $("tracerReportBtn").onclick=openTracerReport;$("generateTracerReport").onclick=exportTracerReport;$("expiriesBtn").onclick=()=>{renderExpiries();$("expiriesDialog").showModal()};$("saveExpiry").onclick=saveExpiry;$("exceptionsBtn").onclick=()=>{renderExceptions();$("exceptionsDialog").showModal()};$("exportManagementBtn").onclick=exportManagement;
 $("searchInput").oninput=()=>{activeQuick="";renderTable()};$("programFilter").onchange=()=>{activeQuick="";renderTable()};$("stateFilter").onchange=()=>{activeQuick="";renderTable()};$("productTypeFilter").onchange=()=>{activeQuick="";renderTable()};$("adminCategoryFilter").onchange=()=>{activeQuick="";renderTable()};$("adminDetailFilter").oninput=()=>{activeQuick="";renderTable()};$("clearFilters").onclick=()=>{$("searchInput").value="";$("programFilter").value="";$("stateFilter").value="";$("productTypeFilter").value="";$("adminCategoryFilter").value="";$("adminDetailFilter").value="";activeQuick="";renderTable()};
 $("saveMedicineClassification").onclick=saveMedicineClassification;document.querySelectorAll(".inventory-reason").forEach(cb=>cb.addEventListener("change",()=>{$("inventoryOtherReasonWrap").style.display=document.querySelector(".inventory-reason[value=\"Otro\"]").checked?"block":"none"}));
