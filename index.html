@@ -1459,7 +1459,10 @@ body{padding-left:0!important}
     <div class="dialog-head"><div><h3>Pedidos mensuales a bodega</h3><p>Fechas 2026: 17/09 · 16/10 · 13/11 · 18/12. Se habilita 3 días antes.</p></div><button value="close" class="secondary">Cerrar</button></div>
     <div id="orderStatus" class="info-strip"></div>
     <div class="button-row wrap"><button type="button" id="prepareOrder" class="good-btn">Preparar pedido</button><button type="button" id="exportOrder" class="secondary">Descargar pedido</button></div>
-    <div class="table-wrap"><table><thead><tr><th>Hoja</th><th>Producto</th><th>CPM 3M</th><th>Stock</th><th>Solicitud teórica</th><th>Solicitud real</th></tr></thead><tbody id="orderTable"></tbody></table></div>
+    <div id="orderAudit" class="info-strip" role="status"></div>
+    <div class="button-row wrap"><label>Buscar producto<input id="orderSearch" type="search" placeholder="Nombre o glosa"></label><label>Mostrar<select id="orderFilter"><option value="all">Todas las líneas</option><option value="pending">Pendientes de revisión</option><option value="linked">Vinculadas al maestro</option></select></label></div>
+    <div class="table-wrap"><table><thead><tr><th>Hoja</th><th>Producto oficial / ABG</th><th>Estado del cruce / datos</th><th>CPM 3M</th><th>Stock</th><th>Solicitud teórica</th><th>Solicitud real</th></tr></thead><tbody id="orderTable"></tbody></table></div>
+    <details><summary>Productos ABG sin vínculo seguro a una línea oficial (revisar aparte)</summary><div class="table-wrap"><table><thead><tr><th>Producto ABG</th><th>Glosa bodega</th><th>CPM 3M</th><th>Stock</th><th>Observación</th></tr></thead><tbody id="orderOutside"></tbody></table></div></details>
     <h4>Historial</h4><div id="orderHistory"></div>
   </form>
 </dialog>
@@ -2130,95 +2133,216 @@ async function importGeneral(file){const wb=await readWorkbook(file),rows=sheetR
 function renderGeneralHistory(){$("generalHistory").innerHTML=generalHistory.slice(0,5).map(h=>{const done=h.items.filter(i=>i.physical!==null).length,dif=h.items.filter(i=>i.physical!==null&&i.system!==null&&i.physical!==i.system).length,acc=done?(done-dif)/done*100:null;return `<div class="history-card"><strong>${new Date(h.date+"T00:00:00").toLocaleDateString("es-CL")}</strong> · QF ${esc(h.qf||"—")} · Exactitud ${acc===null?"—":fmt(acc,1)+"%"} · ${dif} diferencias</div>`}).join("")||'<div class="history-card">Sin inventarios generales cargados.</div>'}
 
 function orderEligibility(){const o=nextOrderInfo();if(!o)return{ok:false,msg:"No hay pedidos futuros configurados."};if(!o.eligible)return{ok:false,msg:`El próximo pedido es ${new Date(o.date+"T00:00:00").toLocaleDateString("es-CL")}. Se habilita 3 días antes.`};const ls=localStorage.getItem(STORAGE.lastStock);if(!sameDay(ls))return{ok:false,msg:"Debes cargar el stock Rayen actualizado hoy antes de preparar el pedido."};return{ok:true,date:o.date,msg:`Pedido ${new Date(o.date+"T00:00:00").toLocaleDateString("es-CL")} listo para preparar.`}}
-function matchMasterByBodega(product){const k=norm(product);if(k.includes("CEFADROXILO")&&k.includes("250")&&k.includes("5 ML")&&(k.includes("SUSP")||k.includes("JBE")||k.includes("JARABE"))){const special=master.find(x=>norm(x.glosaABG).includes("CEFADROXILO")&&norm(x.glosaABG).includes("250")&&norm(x.glosaABG).includes("SUSPENSION"));if(special)return special;}let m=master.find(x=>norm(x.glosaBodega)===k);if(m)return m;const toks=new Set(k.split(" ").filter(x=>x.length>2));let best=null,score=0;master.forEach(x=>{const a=new Set(norm(x.glosaBodega).split(" ").filter(t=>t.length>2)),inter=[...toks].filter(t=>a.has(t)).length,s=inter/Math.max(toks.size,a.size,1);if(s>score){score=s;best=x}});return score>=.78?best:null}
-function prepareOrder(){const e=orderEligibility();$("orderStatus").textContent=e.msg;if(!e.ok)return alert(e.msg);currentOrder=[];["MEDICAMENTOS","PATERNIDAD"].forEach(sh=>(pedidoTemplate.sheets[sh]||[]).forEach(r=>{const m=matchMasterByBodega(r.producto);if(!m)return;const c=cpm3(m),s=stockFor(m);const missing=c===null||s===null;const theoretical=missing?0:Math.max(0,Math.round(c*1.15-s));currentOrder.push({sheet:sh,type:r.tipo,product:r.producto,master:m.glosaABG,cpm:c,stock:s,theoretical,real:theoretical,missing})}));renderOrderTable()}
-function renderOrderTable(){$("orderTable").innerHTML=currentOrder.map((r,i)=>`<tr><td>${r.sheet}</td><td>${esc(r.product)}</td><td>${r.cpm===null?"Sin consumo":fmt(r.cpm)}</td><td>${r.stock===null?"Sin stock cargado":fmt(r.stock)}</td><td>${r.missing?"Revisar datos":fmt(r.theoretical,0)}</td><td><input class="order-input" data-i="${i}" type="number" min="0" value="${r.real}"></td></tr>`).join("");document.querySelectorAll(".order-input").forEach(x=>x.oninput=()=>currentOrder[Number(x.dataset.i)].real=num(x.value)||0)}
+const ORDER_SHEETS=["MEDICAMENTOS","PATERNIDAD"];
+// Normalización exclusiva del pedido. No altera claves de stock, consumo ni localStorage.
+function orderKey(v){
+  return String(v??"").normalize("NFD").replace(/[\u0300-\u036f]/g,"").toUpperCase()
+    .replace(/(?<=\d),(?=\d)/g,".")
+    .replace(/(?<=\d)(?=[A-Z])/g," ").replace(/(?<=[A-Z])(?=\d)/g," ")
+    .replace(/\.(?!\d)/g," ").replace(/[()]/g," ")
+    .replace(/\bU\s+I\b/g,"UI").replace(/\bU\s+G\b/g,"MCG")
+    .replace(/\bUG\b/g,"MCG").replace(/\bMGS\b/g,"MG").replace(/\bGR\b/g,"G")
+    .replace(/\b(?:CM|COM|COMP|COMPRIMIDO)\b/g,"COMPRIMIDOS")
+    .replace(/\b(?:CP|CAP|CAPS|CAPSULA)\b/g,"CAPSULAS")
+    .replace(/\b(?:AMP|AMPOLLA)\b/g,"AMPOLLAS")
+    .replace(/\b(?:FC|FCO|FRASCOS)\b/g,"FRASCO")
+    .replace(/\b(?:SUP|SUPOSITORIO)\b/g,"SUPOSITORIOS")
+    .replace(/\b(?:JBE)\b/g,"JARABE").replace(/\bSUSP\b/g,"SUSPENSION")
+    .replace(/\b(?:SOL|SOLUC)\b/g,"SOLUCION").replace(/\b(?:INY|INYECT)\b/g,"INYECTABLE")
+    .replace(/\bOFT\b/g,"OFTALMICA").replace(/\bRECUB\b/g,"RECUBIERTO")
+    .replace(/\bLIB(?:ER)?\s+PROLON(?:GADA)?\b/g,"LIBERACION PROLONGADA")
+    .replace(/\bXR\b/g,"LIBERACION PROLONGADA")
+    .replace(/\bVALP\b/g,"VALPROICO").replace(/\bIPRATR\b/g,"IPRATROPIO")
+    .replace(/\bRIFAMP\b/g,"RIFAMPICINA").replace(/\bPIRAZINA\b/g,"PIRAZINAMIDA")
+    .replace(/\bISONIAZ\b/g,"ISONIAZIDA").replace(/\bETAMB\b/g,"ETAMBUTOL")
+    .replace(/\bGRAN\b/g,"GRANULAR").replace(/\bP\/\s*/g,"PARA ")
+    .replace(/\s*([/+%])\s*/g,"$1").replace(/\s+/g," ").trim();
+}
+function orderCanonical(v){
+  // Quitar solo repetición de una misma forma/presentación, nunca dosis o componentes.
+  const seen=new Set();
+  return orderKey(v).split(" ").filter(t=>{
+    if(!["COMPRIMIDOS","CAPSULAS","AMPOLLAS","SUPOSITORIOS","OVULOS","FRASCO","CREMA","GEL"].includes(t))return true;
+    if(seen.has(t))return false;seen.add(t);return true;
+  }).join(" ");
+}
+// Excepciones de glosa verificadas contra ambas listas: no se utiliza similitud aproximada.
+// Cada equivalencia exige la glosa completa de la plantilla y de bodega.
+const ORDER_ALIASES=[
+ ["Amoxicilina Con Acido Clavulanico 400 mg./57 mg. Jbe. 5 ml.Frco.","Amoxicilina Con Acido Clavulanico 400 mg./57 mg. Jarabe 5 ml. Frasco"],
+ ["Budesonida Adultos Aerosol Inhalacion 200 Mcg/Dosis (200 dos)","Budesonida Adultos Aerosol Para Inhalacion 200 Mcg/Dosis (200 dos)"],
+ ["Duloxetina con Granulos Con Recub. Enterico 30 Mg. Cap.","Duloxetina Capsulas con Granulos Con Recubrimiento Enterico 30 Mg. Capsulas"],
+ ["Hidrocortisona Polvo Para Solucion Inyectable 500 Mg Amp.","Hidrocortisona Polvo Para Solucion Inyectable 500 Mg"],
+ ["Penicilina G (Como Benzatina)Polvo Susp. Inyect. 1,200,000 U.I. ud.","Penicilina G (Como Benzatina) Polvo Para Suspension Inyectable 1,200,000 U.I. (fra)"],
+ ["Estradiol gel 0,5 mg/ dosis FRASCOS","Estradiol gel 0,5 mg/ dosis (Transdermico o en dispensador) FRASCOS"],
+ ["Paracetamol Infantil Comprimidos Masticables 80 Mg","Paracetamol Infantil Comprimidos Masticables 80 Mg Comprimidos"],
+ ["Paroxetina 20 Mg Comprimidos Recubiertos","Paroxetina 20 Mg Comprimidos Recubiertos Comprimidos"],
+ ["Progesterona Micronizada 100 mg CICLOS","Progesterona Micronizada 100 mg Cap. CICLOS"]
+];
+const ORDER_REVIEW=[
+ ["Clotrimazol Crema Topica 1% Comprimidos","La plantilla dice crema y comprimidos; revisar presentación."],
+ ["Domperidona 1 mg / ml. Gotas Frasco","La glosa de bodega/ABG indica 10 mg/ml, no 1 mg/ml."],
+ ["Acido Valproico 500 mg COMPRIMIDOS","El maestro tiene 500 mg de liberación prolongada; esta línea no especifica liberación."],
+ ["Lamotrigina 50 mg COMPRIMIDOS","El maestro identifica entrega S.S.M.S.; no duplicar con la otra línea."],
+ ["Quetiapina 25 mg. Cm. (entrega S.S.M.S.)","Distinguir entrega S.S.M.S. de la línea comunal."],
+ ["Latanoprost monodosis 0.2ml 50mcg/ml AMPOLLAS","El maestro tiene frasco 2,5 ml, no monodosis."],
+ ["Ibuprofeno 200 mg/5 ml (100ml) JARABE","La plantilla indica 100 ml; ABG registra 120 ml."],
+ ["Isoniazida 200 mg/5 ml Suspension oral 120 ml Fco","Bodega: 200 mg/5 ml, 120 ml; ABG: 100 mg/5 ml, 200 ml."],
+ ["Pargeverina 5mg / 2ml Amp.","Bodega: 5 mg/2 ml; ABG: 5 mg/1 ml."],
+ ["Verapamilo 5 mg/ml. Amp","Bodega: 5 mg/ml; ABG: 5 mg/2 ml."],
+ ["Travoprost 0,004% + Timolol 0,5 mg. Fco (Duotrav) FRASCOS","Bodega indica timolol 0,5 mg; ABG indica 0,5%. Verificar unidad de concentración."],
+ ["Clindamicina 300 mg COMPRIMIDOS","Bodega: comprimidos; ABG: cápsulas."],
+ ["Pregabalina 75 mg. Cm. Comprimidos","Bodega: comprimidos; ABG: cápsulas."],
+ ["Claritromicina Polvo Gran. Para Susp. Oral 250 Mg/5 Ml (80 ml)Fco.","Bodega: frasco 80 ml; ABG: 60 ml."],
+ ["Cloranfenicol Unguento Oftalmico 1% (3,5 gr) POMO","Bodega: 3,5 g; ABG: 5 g."],
+ ["Sulfato Ferroso Soluc. Para Gotas Orales 125 Mg/Ml (10 ml) Fco.","Bodega: 10 ml; ABG: 30 ml."]
+];
+ORDER_ALIASES.push(["Loratadina 5mg / 5ml Jbe x 60ml","Loratadina 5mg / 5ml Jbe x 60ml a 100ml"]);
+function resolveOrderProduct(product,catalog){
+ const key=orderCanonical(product);
+ const review=ORDER_REVIEW.find(([p,msg])=>msg&&orderCanonical(p)===key);
+ const aliases=ORDER_ALIASES.filter(([p])=>orderCanonical(p)===key).map(([,b])=>orderCanonical(b));
+ const hits=key?catalog.filter(x=>x.glosaBodega&&[key,...aliases].includes(orderCanonical(x.glosaBodega))):[];
+ if(review)return {status:"Revisar presentación/origen",detail:review[1],matches:hits};
+ if(hits.length>1)return {status:"Vinculación ambigua",detail:"Coincide con "+hits.map(x=>x.glosaABG).join(" / "),matches:hits};
+ if(hits.length===1)return {status:"Vinculado",detail:"",matches:hits,medicine:hits[0]};
+ return {status:"Sin vínculo seguro",detail:"Sin coincidencia exacta o equivalencia validada en el maestro ABG.",matches:[]};
+}
+function orderTemplateRows(){
+  const sheets=pedidoTemplate?.sheets;
+  if(!sheets||ORDER_SHEETS.some(sh=>!Array.isArray(sheets[sh])||!sheets[sh].length))throw new Error("Plantilla de pedido incompleta. Recarga la página antes de preparar.");
+  return ORDER_SHEETS.flatMap(sh=>sheets[sh].map(r=>{
+    if(!r||typeof r.producto!=="string"||!r.producto.trim())throw new Error("Producto sin glosa en plantilla "+sh);
+    return {sheet:sh,type:r.tipo,product:r.producto.trim()};
+  }));
+}
+let orderUnlinkedMaster=[],orderPreparedDate=null;
+function buildOrderRows(catalog,templateRows){
+  const rows=templateRows.map(r=>{
+    const match=resolveOrderProduct(r.product,catalog);
+    return {...r,match,candidates:match.matches.map(m=>m.glosaABG)};
+  });
+  // Evitar que un mismo consumo/stock alimente dos líneas de pedido.
+  const counts=new Map();
+  rows.forEach(r=>{if(r.match.medicine){const k=norm(r.match.medicine.glosaABG);counts.set(k,(counts.get(k)||0)+1)}});
+  const linked=new Set();
+  const items=rows.map(r=>{
+    const {match,...line}=r;
+    let {status,detail,medicine:m}=match;
+    if(m&&counts.get(norm(m.glosaABG))>1){
+      status="Vinculación ambigua";detail="El mismo producto ABG coincide con varias líneas de pedido. Revisar para no duplicar el consumo.";m=null;
+    }
+    if(m)linked.add(norm(m.glosaABG));
+    const c=m?cpm3(m):null,s=m?stockFor(m):null;
+    const cpm=Number.isFinite(c)&&c>=0?c:null,stock=Number.isFinite(s)&&s>=0?s:null;
+    const missing=!m||cpm===null||stock===null;
+    const theoretical=missing?null:Math.max(0,Math.round(cpm*1.15-stock));
+    return {...line,status,detail,master:m?.glosaABG??null,cpm,stock,theoretical,real:theoretical,missing};
+  });
+  const outside=catalog.filter(m=>!linked.has(norm(m.glosaABG))).map(m=>({
+    product:m.glosaABG,bodega:m.glosaBodega||"",cpm:cpm3(m),stock:stockFor(m),
+    detail:m.controlado||m.disponibleBodega===false?"Circuito separado / no disponible en bodega":"Revisar si corresponde incluir en plantilla oficial"
+  }));
+  return {items,outside};
+}
+function prepareOrder(){
+  const e=orderEligibility();$("orderStatus").textContent=e.msg;if(!e.ok)return alert(e.msg);
+  try{
+    const result=buildOrderRows(master,orderTemplateRows());
+    // Mantener edición manual en memoria al volver a preparar el mismo pedido.
+    const edits=new Map(currentOrder.filter(r=>r.edited&&orderPreparedDate===e.date).map(r=>[JSON.stringify([r.sheet,r.product]),r.real]));
+    currentOrder=result.items;orderUnlinkedMaster=result.outside;orderPreparedDate=e.date;
+    currentOrder.forEach(r=>{const k=JSON.stringify([r.sheet,r.product]);if(edits.has(k)){r.real=edits.get(k);r.edited=true}});
+    $("orderSearch").value="";$("orderFilter").value="all";renderOrderTable();
+  }catch(err){alert(err.message)}
+}
+function orderReason(r){
+  if(r.status!=="Vinculado")return r.status+". "+r.detail;
+  const missing=[];if(r.cpm===null)missing.push("Sin consumo");if(r.stock===null)missing.push("Sin stock cargado");
+  if(r.real===null)missing.push("Sin solicitud real");
+  return missing.join(" · ");
+}
+function renderOrderSummary(){
+  const linked=currentOrder.filter(r=>r.master).length,pending=currentOrder.filter(r=>!r.master).length,missing=currentOrder.filter(r=>r.master&&r.missing).length;
+  $("orderAudit").textContent=currentOrder.length?`${currentOrder.length} líneas de plantilla · ${linked} vinculadas · ${pending} por revisar cruce · ${missing} vinculadas sin datos · ${orderUnlinkedMaster.length} productos ABG sin vínculo seguro.`:"Prepara el pedido para revisar todas las líneas.";
+}
+function renderOrderTable(){
+  renderOrderSummary();
+  const q=orderKey($("orderSearch").value),f=$("orderFilter").value;
+  $("orderTable").innerHTML=currentOrder.map((r,i)=>({r,i})).filter(({r})=>
+    (!q||orderKey([r.product,r.master,...r.candidates].join(" ")).includes(q))&&
+    (f==="all"||f==="linked"&&r.master||f==="pending"&&(r.missing||r.real===null))
+  ).map(({r,i})=>`<tr><td>${esc(r.sheet)}</td><td>${esc(r.product)}<div class="muted">${r.master?esc(r.master):""}</div></td><td class="${orderReason(r)?"result-diff":"result-ok"}">${esc(orderReason(r)||"Vinculado")}</td><td>${r.cpm===null?"—":fmt(r.cpm)}</td><td>${r.stock===null?"—":fmt(r.stock)}</td><td>${r.theoretical===null?"—":fmt(r.theoretical,0)}</td><td><input class="order-input" aria-label="Solicitud real de ${esc(r.product)}" data-i="${i}" type="number" min="0" step="1" value="${r.real??""}"></td></tr>`).join("")||'<tr><td colspan="7">Sin líneas en esta vista.</td></tr>';
+  document.querySelectorAll(".order-input").forEach(x=>x.oninput=()=>{
+    const r=currentOrder[Number(x.dataset.i)];const v=num(x.value);
+    r.real=v!==null&&v>=0&&Number.isInteger(v)?v:null;r.edited=true;
+    x.setCustomValidity(x.value!==""&&r.real===null?"Ingresa una cantidad entera no negativa.":"");
+  });
+  $("orderOutside").innerHTML=orderUnlinkedMaster.map(r=>`<tr><td>${esc(r.product)}</td><td>${esc(r.bodega)}</td><td>${fmt(r.cpm)}</td><td>${fmt(r.stock)}</td><td>${esc(r.detail)}</td></tr>`).join("")||'<tr><td colspan="5">Sin productos pendientes en este listado.</td></tr>';
+}
+function orderWorkbookRows(wb,items){
+  // Validar el contenido y orden completos antes de modificar el Excel.
+  const result=[];
+  ORDER_SHEETS.forEach(sh=>{
+    const ws=wb.getWorksheet(sh);
+    if(!ws)throw new Error("Falta la hoja "+sh+" en la plantilla Excel.");
+    const expected=items.filter(r=>r.sheet===sh),actual=[];
+    for(let row=6;row<=ws.rowCount;row++){
+      const p=String(ws.getCell(row,2).value??"").trim();
+      if(p)actual.push({row,product:p,type:String(ws.getCell(row,1).value??"").trim()});
+    }
+    if(actual.length!==expected.length)throw new Error("Plantilla JSON y Excel no coinciden en número de productos de "+sh+".");
+    actual.forEach((a,i)=>{
+      const x=expected[i];
+      if(a.product!==x.product||a.type!==String(x.type??"").trim())throw new Error("Plantilla JSON y Excel no coinciden en "+sh+", fila "+a.row+".");
+      result.push({ws,row:a.row,x});
+    });
+  });
+  if(result.length!==items.length)throw new Error("Hay líneas del pedido que no corresponden a las hojas oficiales.");
+  return result;
+}
+function fillOrderWorkbook(wb,items,date){
+  const rows=orderWorkbookRows(wb,items);
+  // Conservar únicamente las hojas oficiales, tal como en la versión anterior.
+  ["INSUMOS","DENTAL","CURACIONES"].forEach(name=>{const ws=wb.getWorksheet(name);if(ws)wb.removeWorksheet(ws.id)});
+  const [y,m,d]=date.split("-").map(Number);
+  ORDER_SHEETS.forEach(sh=>{const ws=wb.getWorksheet(sh);ws.getCell("F3").value=new Date(y,m-1,d);ws.getCell("F3").numFmt="dd-mm-yyyy"});
+  rows.forEach(({ws,row,x})=>{
+    ws.getCell(row,3).value=x.cpm;ws.getCell(row,3).numFmt="0.0";
+    ws.getCell(row,4).value=x.stock;
+    // CPM sin redondeo intermedio; resultado íntegro igual al mostrado en el portal.
+    ws.getCell(row,5).value=x.theoretical===null?null:{formula:`IF(COUNT(C${row}:D${row})=2,MAX(0,ROUND(C${row}*1.15-D${row},0)),"")`,result:x.theoretical};
+    ws.getCell(row,6).value=x.real;
+    ws.getCell(row,7).value=null;
+    const reason=orderReason(x);
+    if(reason){
+      const cell=ws.getCell(row,6);
+      cell.note=reason+(x.real!==null?" · Cantidad ingresada manualmente.":" · Sin cantidad calculada/confirmada.");
+      cell.fill={type:"pattern",pattern:"solid",fgColor:{argb:"FFFFF2CC"}};
+      ws.getCell(row,2).note=reason;
+    }
+  });
+  wb.calcProperties.fullCalcOnLoad=true;
+  wb.calcProperties.forceFullCalc=true;
+}
 async function exportOrder(){
-  const e=orderEligibility();
-  if(!e.ok)return alert(e.msg);
-  if(!currentOrder.length)return alert("Primero prepara el pedido.");
+  const e=orderEligibility();if(!e.ok)return alert(e.msg);
+  if(!currentOrder.length||orderPreparedDate!==e.date)return alert("Primero prepara el pedido del período actual.");
+  if([...document.querySelectorAll(".order-input")].some(x=>!x.checkValidity()))return alert("Revisa las cantidades ingresadas: deben ser enteros no negativos.");
+  const pending=currentOrder.filter(r=>orderReason(r)).length;
+  if((pending||orderUnlinkedMaster.length)&&!confirm(`Hay ${pending} líneas con pendientes y ${orderUnlinkedMaster.length} productos ABG sin vínculo seguro. El Excel conservará todas las líneas oficiales; las cantidades desconocidas quedarán vacías y marcadas en amarillo. Los productos sin línea oficial se mantienen en la revisión del portal. ¿Descargar de todos modos?`))return;
   try{await ensureExcelJS()}catch{return alert("No se pudo cargar el módulo Excel para generar el pedido. Revisa la conexión e inténtalo nuevamente.")}
-
   try{
     const response=await fetch("./pedido_template.xlsx",{cache:"no-store"});
     if(!response.ok)throw new Error("No se pudo abrir pedido_template.xlsx");
-    const buffer=await response.arrayBuffer();
-    const wb=new ExcelJS.Workbook();
-    await wb.xlsx.load(buffer);
-
-    // La solicitud final debe contener solamente MEDICAMENTOS y PATERNIDAD.
-    ["INSUMOS","DENTAL","CURACIONES"].forEach(name=>{
-      const ws=wb.getWorksheet(name);
-      if(ws)wb.removeWorksheet(ws.id);
-    });
-
-    const bySheet={};
-    ["MEDICAMENTOS","PATERNIDAD"].forEach(sh=>{
-      bySheet[sh]=new Map(
-        currentOrder.filter(r=>r.sheet===sh).map(r=>[norm(r.product),r])
-      );
-    });
-
-    ["MEDICAMENTOS","PATERNIDAD"].forEach(sh=>{
-      const ws=wb.getWorksheet(sh);
-      if(!ws)return;
-
-      // Fecha programada del pedido.
-      const [y,m,d]=e.date.split("-").map(Number);
-      ws.getCell("F3").value=new Date(y,m-1,d);
-      ws.getCell("F3").numFmt="dd-mm-yyyy";
-
-      const map=bySheet[sh];
-
-      // Fila 5 = encabezado; los productos comienzan en fila 6.
-      for(let row=6;row<=ws.rowCount;row++){
-        const product=String(ws.getCell(row,2).value??"").trim();
-        if(!product)continue;
-        const x=map.get(norm(product));
-
-        if(x){
-          ws.getCell(row,3).value=Math.round(x.cpm*10)/10;   // consumo mensual
-          ws.getCell(row,4).value=x.stock;                   // stock actual
-          // SOLICITUD TEÓRICA con referencias directas para evitar #REF! en Excel.
-          ws.getCell(row,5).value={formula:`MAX(0,C${row}*1.15-D${row})`};
-          ws.getCell(row,6).value=x.real;                    // solicitud real editable
-          ws.getCell(row,7).value=null;                      // entrega bodega
-        }else{
-          // Los productos que no corresponden a medicamentos del maestro quedan fuera del pedido.
-          ws.getCell(row,3).value=null;
-          ws.getCell(row,4).value=null;
-          ws.getCell(row,5).value={formula:`MAX(0,C${row}*1.15-D${row})`};
-          ws.getCell(row,6).value=null;
-          ws.getCell(row,7).value=null;
-        }
-      }
-    });
-
-    wb.calcProperties.fullCalcOnLoad=true;
-    wb.calcProperties.forceFullCalc=true;
-
+    const wb=new ExcelJS.Workbook();await wb.xlsx.load(await response.arrayBuffer());
+    fillOrderWorkbook(wb,currentOrder,e.date);
     const output=await wb.xlsx.writeBuffer();
     const blob=new Blob([output],{type:"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"});
-    const a=document.createElement("a");
-    a.href=URL.createObjectURL(blob);
-    a.download=`Pedido_Farmacia_ABG_${e.date}.xlsx`;
-    a.click();
-    URL.revokeObjectURL(a.href);
-
-    ordersHistory.unshift({
-      type:"mensual",
-      date:new Date().toISOString(),
-      scheduled:e.date,
-      status:"Generado",
-      items:currentOrder.length
-    });
-    save(STORAGE.orders,ordersHistory);
-    renderOrderHistory();
-    renderAlerts();
-  }catch(err){
-    console.error(err);
-    alert("No fue posible generar la plantilla oficial del pedido: "+err.message);
-  }
+    const a=document.createElement("a");a.href=URL.createObjectURL(blob);a.download=`Pedido_Farmacia_ABG_${e.date}.xlsx`;a.click();URL.revokeObjectURL(a.href);
+    ordersHistory.unshift({type:"mensual",date:new Date().toISOString(),scheduled:e.date,status:pending||orderUnlinkedMaster.length?"Generado con pendientes":"Generado",items:currentOrder.length,pending,unlinkedMaster:orderUnlinkedMaster.length});
+    save(STORAGE.orders,ordersHistory);renderOrderHistory();renderAlerts();
+  }catch(err){console.error(err);alert("No fue posible generar la plantilla oficial del pedido: "+err.message)}
 }
 function renderOrderHistory(){$("orderHistory").innerHTML=ordersHistory.filter(x=>x.type==="mensual").slice(0,6).map(x=>`<div class="history-card"><strong>${new Date(x.scheduled+"T00:00:00").toLocaleDateString("es-CL")}</strong> · ${esc(x.status)} · ${x.items||0} líneas</div>`).join("")||'<div class="history-card">Sin pedidos mensuales generados.</div>'}
 
@@ -2836,7 +2960,7 @@ $("addAnnualGeneralDate").onclick=()=>{const y=$("annualYear").value;annualDraft
 $("saveAnnualConfig").onclick=saveAnnualConfiguration;
 
 $("generalInventoryBtn").onclick=()=>{$("tens1").value=participants.tens1;$("tens2").value=participants.tens2;$("tens3").value=participants.tens3;$("qfName").value=participants.qf;renderGeneralCalendar();renderGeneralHistory();$("generalInventoryDialog").showModal()};$("addGeneralDate").onclick=()=>{generalDates.push({date:todayISO(),status:"Programado"});save(STORAGE.generalDates,generalDates);renderGeneralCalendar()};$("generateGeneral").onclick=generateGeneral;$("generalCompletedFile").onchange=async e=>{if(e.target.files[0])await importGeneral(e.target.files[0]);e.target.value=""};
-$("ordersBtn").onclick=()=>{const e=orderEligibility();$("orderStatus").textContent=e.msg;renderOrderTable();renderOrderHistory();$("ordersDialog").showModal()};$("prepareOrder").onclick=prepareOrder;$("exportOrder").onclick=exportOrder;
+$("ordersBtn").onclick=()=>{const e=orderEligibility();$("orderStatus").textContent=e.msg;renderOrderTable();renderOrderHistory();$("ordersDialog").showModal()};$("prepareOrder").onclick=prepareOrder;$("exportOrder").onclick=exportOrder;$("orderSearch").oninput=renderOrderTable;$("orderFilter").onchange=renderOrderTable;
 $("tracerReportBtn").onclick=openTracerReport;$("generateTracerReport").onclick=exportTracerReport;$("expiriesBtn").onclick=()=>{renderExpiries();$("expiriesDialog").showModal()};$("saveExpiry").onclick=saveExpiry;$("exceptionsBtn").onclick=()=>{renderExceptions();$("exceptionsDialog").showModal()};$("exportManagementBtn").onclick=exportManagement;
 $("searchInput").oninput=()=>{activeQuick="";renderTable()};$("programFilter").onchange=()=>{activeQuick="";renderTable()};$("stateFilter").onchange=()=>{activeQuick="";renderTable()};$("productTypeFilter").onchange=()=>{activeQuick="";renderTable()};$("adminCategoryFilter").onchange=()=>{activeQuick="";renderTable()};$("adminDetailFilter").oninput=()=>{activeQuick="";renderTable()};$("clearFilters").onclick=()=>{$("searchInput").value="";$("programFilter").value="";$("stateFilter").value="";$("productTypeFilter").value="";$("adminCategoryFilter").value="";$("adminDetailFilter").value="";activeQuick="";renderTable()};
 $("saveMedicineClassification").onclick=saveMedicineClassification;document.querySelectorAll(".inventory-reason").forEach(cb=>cb.addEventListener("change",()=>{$("inventoryOtherReasonWrap").style.display=document.querySelector(".inventory-reason[value=\"Otro\"]").checked?"block":"none"}));
