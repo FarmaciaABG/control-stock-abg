@@ -2384,30 +2384,72 @@ function orderWorkbookRows(wb,items){
   if(result.length!==items.length)throw new Error("Hay líneas del pedido que no corresponden a las hojas oficiales.");
   return result;
 }
-function fillOrderWorkbook(wb,items,date){
-  const rows=orderWorkbookRows(wb,items);
-  // Conservar únicamente las hojas oficiales, tal como en la versión anterior.
-  ["INSUMOS","DENTAL","CURACIONES"].forEach(name=>{const ws=wb.getWorksheet(name);if(ws)wb.removeWorksheet(ws.id)});
+function fillOrderWorkbook(source,items,date){
+  // No reserializar las tablas/validaciones/protecciones heredadas del archivo oficial:
+  // ExcelJS 4.4 reduce algunas tablas de 7 a 5 columnas, lo que Excel repara.
+  const rows=orderWorkbookRows(source,items);
+  const wb=new ExcelJS.Workbook();
   const [y,m,d]=date.split("-").map(Number);
-  ORDER_SHEETS.forEach(sh=>{const ws=wb.getWorksheet(sh);ws.getCell("F3").value=new Date(y,m-1,d);ws.getCell("F3").numFmt="dd-mm-yyyy"});
-  rows.forEach(({ws,row,x})=>{
-    ws.getCell(row,3).value=x.cpm;ws.getCell(row,3).numFmt="0.0";
-    ws.getCell(row,4).value=x.stock;
-    if(Object.prototype.hasOwnProperty.call(x.manual||{},"stock"))ws.getCell(row,4).note="Stock ajustado manualmente para este pedido; no modifica el saldo Rayen guardado."
-    // CPM sin redondeo intermedio; resultado íntegro igual al mostrado en el portal.
-    ws.getCell(row,5).value=x.theoretical===null?null:Object.prototype.hasOwnProperty.call(x.manual||{},"theoretical")?x.theoretical:{formula:`IF(COUNT(C${row}:D${row})=2,MAX(0,ROUND(C${row}*1.15-D${row},0)),"")`,result:x.theoretical};
-    ws.getCell(row,6).value=x.real;
-    ws.getCell(row,7).value=null;
-    const reason=orderReason(x);
-    if(reason){
-      const cell=ws.getCell(row,6);
-      cell.note=reason+(Object.prototype.hasOwnProperty.call(x.manual||{},"real")&&x.real!==null?" · Solicitud real ingresada manualmente.":x.real===null?" · Sin cantidad calculada/confirmada.":" · Solicitud sugerida con los datos disponibles.");
-      if(orderNeedsReview(x))cell.fill={type:"pattern",pattern:"solid",fgColor:{argb:"FFFFF2CC"}};
-      ws.getCell(row,2).note=reason;
+  const clone=v=>JSON.parse(JSON.stringify(v));
+  const imageIds=new Map();
+  ORDER_SHEETS.forEach(sh=>{
+    const src=source.getWorksheet(sh), sheetRows=rows.filter(r=>r.ws===src);
+    const last=sheetRows[sheetRows.length-1].row;
+    const ws=wb.addWorksheet(sh,{views:[{state:"frozen",ySplit:5}],pageSetup:{orientation:"landscape",fitToPage:true,fitToWidth:1,fitToHeight:0,printTitlesRow:"5:5",printArea:"A1:G"+last}});
+    for(let col=1;col<=7;col++)ws.getColumn(col).width=src.getColumn(col).width||15;
+    for(let row=1;row<=last;row++){
+      const original=src.getRow(row);if(original.height)ws.getRow(row).height=original.height;
+      for(let col=1;col<=7;col++){
+        const from=src.getCell(row,col),to=ws.getCell(row,col);
+        to.style=clone(from.style||{});
+        // Solo texto/valores de encabezado y glosas, sin arrastrar fórmulas ni enlaces.
+        if((row<=5||col<=2)&&(!from.isMerged||from.master===from)){
+          if(typeof from.value==="string"||typeof from.value==="number")to.value=from.value;
+        }
+      }
+    }
+    ["B2:D3","F2:G2","A1:A4","F3:G3"].forEach(range=>ws.mergeCells(range));
+    // Conservar logo de la plantilla sin arrastrar sus relaciones ni nombres definidos.
+    for(const image of src.getImages()){
+      const media=source.getImage(image.imageId);
+      if(!media?.buffer||!["png","jpeg","gif"].includes(media.extension))continue;
+      if(!imageIds.has(image.imageId))imageIds.set(image.imageId,wb.addImage({buffer:media.buffer,extension:media.extension}));
+      const range=image.range;
+      if(range.tl&&range.br)ws.addImage(imageIds.get(image.imageId),{tl:{col:range.tl.col,row:range.tl.row},br:{col:range.br.col,row:range.br.row},editAs:"oneCell"});
+      else if(range.tl&&range.ext)ws.addImage(imageIds.get(image.imageId),{tl:{col:range.tl.col,row:range.tl.row},ext:range.ext,editAs:"oneCell"});
+    }
+    ws.getCell("F3").value=new Date(Date.UTC(y,m-1,d));ws.getCell("F3").numFmt="dd-mm-yyyy";
+    ws.autoFilter="A5:G"+last;
+    for(const {row,x} of sheetRows){
+      ws.getCell(row,3).value=x.cpm;ws.getCell(row,3).numFmt="0.0";
+      ws.getCell(row,4).value=x.stock;
+      if(Object.prototype.hasOwnProperty.call(x.manual||{},"stock"))ws.getCell(row,4).note="Stock ajustado manualmente para este pedido; no modifica el saldo Rayen guardado.";
+      ws.getCell(row,5).value=x.theoretical===null?null:Object.prototype.hasOwnProperty.call(x.manual||{},"theoretical")?x.theoretical:{formula:`IF(COUNT(C${row}:D${row})=2,MAX(0,ROUND(C${row}*1.15-D${row},0)),"")`,result:x.theoretical};
+      ws.getCell(row,6).value=x.real;
+      ws.getCell(row,7).value=null;
+      const reason=orderReason(x);
+      if(reason){
+        ws.getCell(row,2).note=reason;
+        ws.getCell(row,6).note=reason+(x.real===null?" · Sin cantidad calculada/confirmada.":" · Revisar cantidad según los datos disponibles.");
+        if(orderNeedsReview(x))ws.getCell(row,6).fill={type:"pattern",pattern:"solid",fgColor:{argb:"FFFFF2CC"}};
+      }
     }
   });
   wb.calcProperties.fullCalcOnLoad=true;
-  wb.calcProperties.forceFullCalc=true;
+  return wb;
+}
+async function verifyOrderExport(output,items){
+  const check=new ExcelJS.Workbook();await check.xlsx.load(output);
+  if(check.worksheets.length!==ORDER_SHEETS.length)throw Error("El Excel generado no contiene las dos hojas oficiales.");
+  const rows=orderWorkbookRows(check,items);
+  for(const {ws,row,x} of rows){
+    for(const [col,field] of [[3,"cpm"],[4,"stock"],[5,"theoretical"],[6,"real"]]){
+      const value=ws.getCell(row,col).value,actual=value&&typeof value==="object"&&"formula" in value?value.result:value;
+      // ExcelJS omite el resultado 0 al releer una fórmula, aunque lo escribe en XML.
+      const zeroFormula=col===5&&x[field]===0&&value?.formula===`IF(COUNT(C${row}:D${row})=2,MAX(0,ROUND(C${row}*1.15-D${row},0)),"")`&&actual===undefined;
+      if(!zeroFormula&&(actual??null)!==(x[field]??null))throw Error("No se verificó "+field+" de "+x.product+". Se conservó el borrador.");
+    }
+  }
 }
 async function exportOrder(){
   const e=orderEligibility();if(!e.ok)return alert(e.msg);
@@ -2420,8 +2462,10 @@ async function exportOrder(){
     const response=await fetch("./pedido_template.xlsx",{cache:"no-store"});
     if(!response.ok)throw new Error("No se pudo abrir pedido_template.xlsx");
     const wb=new ExcelJS.Workbook();await wb.xlsx.load(await response.arrayBuffer());
-    fillOrderWorkbook(wb,currentOrder,e.date);
-    const output=await wb.xlsx.writeBuffer();
+    const orderItems=JSON.parse(JSON.stringify(currentOrder));
+    const clean=fillOrderWorkbook(wb,orderItems,e.date);
+    const output=await clean.xlsx.writeBuffer();
+    await verifyOrderExport(output,orderItems);
     const blob=new Blob([output],{type:"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"});
     const a=document.createElement("a");a.href=URL.createObjectURL(blob);a.download=`Pedido_Farmacia_ABG_${e.date}.xlsx`;a.click();URL.revokeObjectURL(a.href);
     ordersHistory.unshift({type:"mensual",date:new Date().toISOString(),scheduled:e.date,status:pending||orderUnlinkedMaster.length?"Generado con pendientes":"Generado",items:currentOrder.length,pending,unlinkedMaster:orderUnlinkedMaster.length});
