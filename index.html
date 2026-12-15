@@ -2839,7 +2839,7 @@ async function exportWorkbook(sheets,filename){await ensureSheetJS();const wb=XL
 
 function backup(){downloadJSON({version:VERSION,date:new Date().toISOString(),timeline,warehouse,arsenalAdd,arsenalOverride,arsenalRemoved,weeklyHistory,generalDates,generalHistory,participants,ordersHistory,expiries,stockouts,medicineMeta,controlledReconciliation},`Respaldo_ABG_${todayISO()}.json`)}
 function downloadJSON(obj,name){const b=new Blob([JSON.stringify(obj,null,2)],{type:"application/json"}),a=document.createElement("a");a.href=URL.createObjectURL(b);a.download=name;a.click();URL.revokeObjectURL(a.href)}
-async function importBackup(file){const x=JSON.parse(await file.text());if(!confirm("Esto reemplazará los datos guardados localmente. ¿Continuar?"))return;timeline=x.timeline||{};warehouse=x.warehouse||{};arsenalAdd=x.arsenalAdd||[];arsenalOverride=x.arsenalOverride||{};arsenalRemoved=x.arsenalRemoved||[];weeklyHistory=x.weeklyHistory||[];generalDates=x.generalDates||generalDates;generalHistory=x.generalHistory||[];participants=x.participants||participants;ordersHistory=x.ordersHistory||[];expiries=x.expiries||[];stockouts=x.stockouts||{};medicineMeta=x.medicineMeta||{};controlledReconciliation=x.controlledReconciliation||controlledReconciliation;Object.entries({[STORAGE.timeline]:timeline,[STORAGE.warehouse]:warehouse,[STORAGE.arsenalAdd]:arsenalAdd,[STORAGE.arsenalOverride]:arsenalOverride,[STORAGE.arsenalRemoved]:arsenalRemoved,[STORAGE.weekly]:weeklyHistory,[STORAGE.generalDates]:generalDates,[STORAGE.generalHistory]:generalHistory,[STORAGE.participants]:participants,[STORAGE.orders]:ordersHistory,[STORAGE.expiries]:expiries,[STORAGE.stockouts]:stockouts,[STORAGE.medicineMeta]:medicineMeta,[STORAGE.controlledReconciliation]:controlledReconciliation}).forEach(([k,v])=>save(k,v));applyArsenal();populateDatalist();renderAll();alert("Respaldo importado.")}
+async function importBackup(file){const x=JSON.parse(await file.text());if(x?.type==="abg-sync-local-backup"){await abgRestoreBackup(x);return}if(!confirm("Esto reemplazará los datos guardados localmente. ¿Continuar?"))return;timeline=x.timeline||{};warehouse=x.warehouse||{};arsenalAdd=x.arsenalAdd||[];arsenalOverride=x.arsenalOverride||{};arsenalRemoved=x.arsenalRemoved||[];weeklyHistory=x.weeklyHistory||[];generalDates=x.generalDates||generalDates;generalHistory=x.generalHistory||[];participants=x.participants||participants;ordersHistory=x.ordersHistory||[];expiries=x.expiries||[];stockouts=x.stockouts||{};medicineMeta=x.medicineMeta||{};controlledReconciliation=x.controlledReconciliation||controlledReconciliation;Object.entries({[STORAGE.timeline]:timeline,[STORAGE.warehouse]:warehouse,[STORAGE.arsenalAdd]:arsenalAdd,[STORAGE.arsenalOverride]:arsenalOverride,[STORAGE.arsenalRemoved]:arsenalRemoved,[STORAGE.weekly]:weeklyHistory,[STORAGE.generalDates]:generalDates,[STORAGE.generalHistory]:generalHistory,[STORAGE.participants]:participants,[STORAGE.orders]:ordersHistory,[STORAGE.expiries]:expiries,[STORAGE.stockouts]:stockouts,[STORAGE.medicineMeta]:medicineMeta,[STORAGE.controlledReconciliation]:controlledReconciliation}).forEach(([k,v])=>save(k,v));applyArsenal();populateDatalist();renderAll();alert("Respaldo importado.")}
 
 
 const KPI_TITLES={
@@ -3215,6 +3215,7 @@ async function abgWrite(explicit,inside=false){
   if(remote.payload===null){
     if(!explicit){abgMessage("Nube vacía · debes iniciar la primera copia manualmente.");return}
     if(!confirm("¿Crear la primera copia privada ABG con TODOS los datos guardados en este equipo? Usa el equipo con los datos más recientes."))return;
+    abgBackup();
   }else if(!meta||meta.user!==abgUser.id||meta.revision!==remote.revision){
     abgMessage("Guardado bloqueado: la nube ya tiene otra versión. Respalda tu copia local y carga la versión de nube antes de editar.");return;
   }
@@ -3236,13 +3237,23 @@ async function abgRead(){
   if(remote.payload===null)throw Error("Todavía no hay una copia en la nube.");
   const incoming=abgValidatePayload(remote.payload),hash=await abgHash(incoming);
   if(!confirm("Cargar los datos ABG de la nube reemplazará la copia local de este navegador. Se descargará un respaldo completo de esta copia antes. ¿Continuar?"))return;
+  abgApplySnapshot(incoming,{revision:remote.revision,hash});
+}
+async function abgRestoreBackup(backup){
+  const incoming=abgValidatePayload(backup.payload);
+  if(abgBusy||abgSyncBlocked)throw Error("Termina la sincronización o recarga antes de restaurar.");
+  if(!confirm("Restaurar este respaldo completo reemplazará la copia local. Se descargará un respaldo de la copia actual. La restauración no sobrescribirá la nube. ¿Continuar?"))return;
+  abgApplySnapshot(incoming,null);
+}
+function abgApplySnapshot(incoming,metadata){
+  if(abgSyncBlocked)throw Error("Otra pestaña modificó datos; recarga antes de restaurar.");
   // La copia previa se exporta antes de escribir. Si falla alguna escritura, se revierte.
   const before=abgSnapshot();abgBackup();
   const oldMeta=localStorage.getItem(ABG_SYNC_META);
   try{
     for(const k of ABG_SYNC_KEYS)localStorage.removeItem(k);
     for(const k of ABG_SYNC_KEYS)if(incoming.values[k]!==null)localStorage.setItem(k,incoming.values[k]);
-    abgSetMeta(remote.revision,hash);
+    if(metadata)abgSetMeta(metadata.revision,metadata.hash);else localStorage.removeItem(ABG_SYNC_META);
   }catch(err){
     for(const k of ABG_SYNC_KEYS)localStorage.removeItem(k);
     for(const k of ABG_SYNC_KEYS)if(before.values[k]!==null)localStorage.setItem(k,before.values[k]);
